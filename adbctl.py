@@ -1,5 +1,6 @@
 """adb 操作 BlueStacks 的小工具：截圖、點擊、拖曳。"""
 import gzip
+import socket
 import struct
 import subprocess
 import time
@@ -32,14 +33,48 @@ class _FrameStream:
         self.latest = None          # (收到的時間, 影像)
         self.alive = True
         self.paused = False
-        self.proc = None
+        self.proc = self.conn = None
+        self.use_net = True
         threading.Thread(target=self._run, daemon=True).start()
 
     def pause(self):
         """集氣時暫停，讓集氣條的串流跑得更快。"""
         self.paused = True
-        if self.proc:
-            self.proc.kill()
+        self._close()
+
+    def _close(self):
+        for x, f in ((self.conn, "close"), (self.proc, "kill")):
+            try:
+                if x:
+                    getattr(x, f)()
+            except OSError:
+                pass
+
+    def _open(self):
+        """開始連續截圖，回傳「讀一段資料」的函式。
+        優先讓模擬器走本機網路直接傳（只綁 127.0.0.1，每張約 0.20 秒），連不上才用 adb（約 0.26 秒）。"""
+        loop = "while screencap | gzip -1; do :; done"
+        self.conn = None
+        if self.use_net:
+            srv = socket.socket()
+            try:
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                srv.settimeout(3)
+                self.proc = subprocess.Popen([ADB, "-s", SERIAL, "shell", f"{loop} | nc 10.0.2.2 {srv.getsockname()[1]}"],
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.conn, _ = srv.accept()
+                self.conn.settimeout(4)
+                return lambda: self.conn.recv(1 << 18)
+            except OSError:
+                self.use_net = False
+                self._close()
+                self.conn = None
+            finally:
+                srv.close()
+        self.proc = subprocess.Popen([ADB, "-s", SERIAL, "exec-out", loop],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return lambda: self.proc.stdout.read1(1 << 18)
 
     def resume(self):
         self.paused = False
@@ -50,13 +85,11 @@ class _FrameStream:
             if self.paused:
                 time.sleep(0.05)
                 continue
-            p = subprocess.Popen([ADB, "-s", SERIAL, "exec-out", "while screencap | gzip -1; do :; done"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            self.proc = p
+            read = self._open()
             d, buf = zlib.decompressobj(31), bytearray()
             try:
                 while self.alive:
-                    data = p.stdout.read1(1 << 18)
+                    data = read()
                     if not data:
                         break
                     while data:
@@ -75,9 +108,9 @@ class _FrameStream:
             except Exception:
                 pass
             finally:
-                p.kill()
+                self._close()
             if not self.paused:
-                time.sleep(0.5)
+                time.sleep(0.2)
 
     def get(self, newer_than, timeout=3.0):
         end = time.time() + timeout
@@ -131,6 +164,13 @@ def tap(x, y):
     swipe(x, y, x + 1, y + 1, 150)
 
 
+def quick_tap(x, y, hold=0.07):
+    """直接寫觸控裝置的點擊：不用等 input 指令啟動（約 0.5 秒），按住 0.07 秒就放開。"""
+    touch_down(x, y)
+    time.sleep(hold)
+    touch_up()
+
+
 def swipe(x1, y1, x2, y2, ms=400):
     adb("shell", "input", "swipe", str(int(x1)), str(int(y1)),
         str(int(x2)), str(int(y2)), str(int(ms)))
@@ -167,6 +207,11 @@ def _send(events):
             return
         except OSError:
             _pipe = None
+
+
+def warm_touch():
+    """先把觸控通道接好（第一次要 0.3 秒）。"""
+    _send([])
 
 
 def touch_down(x, y):

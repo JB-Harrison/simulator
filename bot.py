@@ -6,6 +6,7 @@
 import math
 import os
 import sys
+import threading
 import time
 
 import cv2
@@ -526,7 +527,8 @@ def predict_full(run):
     pts = [(t, f) for t, f in run if f > 0.05][-3:]
     if not pts:
         return None
-    return float(np.mean([t + CHARGE_T * (1 - f ** (1 / CHARGE_P)) for t, f in pts]))
+    # 畫面只會晚到、不會早到：傳輸頓一下的那張會把滿格時間推晚，所以採信最早的推算
+    return float(min(t + CHARGE_T * (1 - f ** (1 / CHARGE_P)) for t, f in pts))
 
 
 STRIP_Y0, STRIP_ROWS = 100, 60          # 集氣時只串流畫面最上方這一條（約 0.12 秒一張）
@@ -610,6 +612,32 @@ def learn_type(slot, before, pos, direction):
         print(f"    看箭頭顏色：{CHARS[name]['name']} 是{t}", flush=True)
 
 
+def save_chars():
+    json.dump(CHARS, open(os.path.join(HERE, "chars", "characters.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=2)
+
+
+def known_not_charge(slot):
+    """這一格確定不用集氣（拖完就能放）：先看角色庫，認不出角色才看這場的紀錄。"""
+    ch = CHARS.get(PARTY[slot]) if slot is not None else None
+    if ch is not None and "charge" in ch:
+        return not ch["charge"]
+    return NOT_CHARGE.get(slot, 0) >= 2
+
+
+def remember_charge(slot, charging):
+    """把「要不要集氣」記在角色身上，換隊伍也不用重新試。看過一次集氣條就確定要；連續 3 次沒有才算不用。"""
+    ch = CHARS.get(PARTY[slot])
+    if ch is None or ch.get("charge"):
+        return
+    ch["charge_miss"] = 0 if charging else ch.get("charge_miss", 0) + 1
+    if charging or ch["charge_miss"] >= 3:
+        ch["charge"] = bool(charging)
+        ch.pop("charge_miss")
+        save_chars()
+        print(f"    記住：{ch['name']} {'要集氣' if charging else '不用集氣'}", flush=True)
+
+
 def shoot(direction, tag="shot", slot=None, before=None, pos=None):
     """按下 → 拖到瞄準位置 → 上方出現集氣條就一直看著它，算出「下一刻會到 100%」就放開；
     沒有集氣條就直接放開。"""
@@ -618,13 +646,13 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
     cx, cy = 450, 620   # 從畫面中間拖，往反方向拉
     adbctl.touch_down(cx, cy)
     for k in (0.35, 0.7, 1.0):
-        time.sleep(0.03)
+        time.sleep(0.025)
         adbctl.touch_move(cx - ux * DRAG * k, cy - uy * DRAG * k)
     if before is not None and pos is not None and slot is not None and SHOOTER_TYPE == "?":
         learn_type(slot, before, pos, direction)
     t0 = time.time()
-    if NOT_CHARGE.get(slot, 0) >= 2:
-        time.sleep(0.05)                             # 這一格已經確認不是集氣型：拖完直接放開
+    if known_not_charge(slot):
+        time.sleep(0.03)                             # 這一格已經確認不是集氣型：拖完直接放開
         adbctl.touch_up()
         SHOT_AT = time.time()
         return False
@@ -632,6 +660,7 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
     stream = GaugeStream()
     charging, samples, run, reason, missing = False, [], [], "超時", 0
     after, full_seen, full_last = [], 0, False
+    late_skips = 0
     try:
         while time.time() - t0 < HOLD_MAX:
             t, img = stream.read()
@@ -653,7 +682,6 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
             missing = 0
             f = gauge_fill(img)
             samples.append((round(t - t0, 2), round(f, 2)))
-            cv2.imwrite(os.path.join(LOG, f"strip_{tag}_{len(samples):02d}_{int(f * 100)}.png"), img[STRIP_Y0:])
             if run and f < run[-1][1] - 0.15:
                 run = []                             # 歸零重來，重新記這一輪
             run.append((t, f))
@@ -669,7 +697,10 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
             t_full = predict_full(run)
             if t_full is not None:
                 wait = t_full - RELEASE_LEAD - TOUCH_LAT - time.time()
-                if wait < 0.13:                      # 下一張畫面來之前就會滿：算好時間放開
+                if wait < -0.03 and late_skips < 3:  # 畫面頓到，已經來不及：等歸零後的下一輪
+                    late_skips += 1
+                    continue
+                if wait < 0.2:                       # 下一張畫面（可能頓一下）來之前就會滿：算好時間放開
                     time.sleep(max(0.0, wait))
                     reason = f"預測滿格（最後看到 {f:.2f}，誤差 {(time.time() + TOUCH_LAT - t_full) * 1000:+.0f} 毫秒）"
                     break
@@ -681,12 +712,12 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
                 if img is None:
                     break
                 after.append((round(t - t0, 2), round(gauge_fill(img), 2) if gauge_present(img) else None))
-                cv2.imwrite(os.path.join(LOG, f"strip_{tag}_after{k}.png"), img[STRIP_Y0:])
         stream.close()
         adbctl.resume_stream()
     SHOT_AT = time.time()
     if slot is not None:
         NOT_CHARGE[slot] = 0 if charging else NOT_CHARGE.get(slot, 0) + 1
+        remember_charge(slot, charging)
     if charging:
         print(f"    集氣：{reason}，按了 {time.time() - t0:.2f} 秒，過程 {samples}，放開後 {after}", flush=True)
         end = after[-1][1] if after else None        # 放開後集氣條會停住，最後的值就是實際集到的
@@ -709,7 +740,7 @@ def save_debug(img, n, slot, shooter, target, balls):
         cv2.arrowedLine(dbg, shooter[:2], target[:2], (0, 0, 255), 5)
     cv2.putText(dbg, f"turn {n} slot {slot + 1}", (20, 90),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3)
-    cv2.imwrite(os.path.join(LOG, f"turn{n:03d}.png"), dbg)
+    threading.Thread(target=cv2.imwrite, args=(os.path.join(LOG, f"turn{n:03d}.png"), dbg)).start()   # 不要擋住出手
 
 
 def wait_turn(last_slot, timeout=60):

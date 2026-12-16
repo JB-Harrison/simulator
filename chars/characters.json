@@ -3,19 +3,22 @@
     "name": "金髮白衣",
     "portrait": "chars/c1_portrait.png",
     "ball": "chars/c1_ball.png",
-    "type": "反射"
+    "type": "反射",
+    "charge": false
   },
   "c2": {
     "name": "戴帽女孩",
     "portrait": "chars/c2_portrait.png",
     "ball": "chars/c2_ball.png",
-    "type": "貫通"
+    "type": "貫通",
+    "charge": true
   },
   "c3": {
     "name": "天使金髮(助戰)",
     "portrait": "chars/c3_portrait.png",
     "ball": "chars/c3_ball.png",
-    "type": "?"
+    "type": "?",
+    "charge": true
   },
   "c4": {
     "name": "有角金髮(助戰)",
@@ -27,25 +30,29 @@
     "name": "紫髮(貫通)",
     "portrait": "chars/c5_portrait.png",
     "ball": "chars/c5_ball.png",
-    "type": "貫通"
+    "type": "貫通",
+    "charge_miss": 1
   },
   "c6": {
     "name": "黃色(反射)",
     "portrait": "chars/c6_portrait.png",
     "ball": "chars/c6_ball.png",
-    "type": "反射"
+    "type": "反射",
+    "charge_miss": 1
   },
   "c7": {
     "name": "雙人(貫通)",
     "portrait": "chars/c7_portrait.png",
     "ball": "chars/c7_ball.png",
-    "type": "貫通"
+    "type": "貫通",
+    "charge": true
   },
   "c8": {
     "name": "紫髮偶像(助戰)",
     "portrait": "chars/c8_portrait.png",
     "ball": "chars/c8_ball.png",
     "type": "反射",
-    "ball_dy": -8
+    "ball_dy": -8,
+    "charge": true
   }
 }

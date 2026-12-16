@@ -29,7 +29,7 @@ TPL = {n: T(n) for n in [
     "btn_detail", "badge_new", "btn_solo", "hdr_helper", "btn_sortie", "connecting", "loading", "loading2",
     "dlg_miracle", "dlg_giveup", "dlg_helperteam",
     "btn_bulk", "hdr_bulk", "hdr_owned", "btn_decide", "badge_cleared", "dlg_dup_helper",
-    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "badge_bonus",
+    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "btn_back", "badge_bonus",
 ]}
 
 # 開場隊形：四顆彈珠的位置（BATTLE 1 第一回合）
@@ -111,11 +111,6 @@ def collect_coins(img):
            if stats[i][4] > 250]
     if not pts:
         return False
-    collect_coins.saved = getattr(collect_coins, "saved", 0)
-    if collect_coins.saved < 30:
-        area = cv2.countNonZero(gold)
-        cv2.imwrite(os.path.join(SHOTS, f"coins_{time.strftime('%H%M%S')}_{area}.png"), img)
-        collect_coins.saved += 1
     cmds = "; ".join(f"input swipe {x} {y} {x} {y} 40" for x, y in pts[:20])
     adbctl.adb("shell", cmds)
     return True
@@ -152,6 +147,41 @@ def read_team_types(img, decide):
         out.append("貫通" if blue > 0.3 and blue > red else "反射" if red > 0.25 else "?")
     cv2.imwrite(os.path.join(SHOTS, "team_types.png"), img[y - 200:y + 60])
     return out
+
+
+def wait_find(name, th=0.85, timeout=6.0):
+    """只盯一個按鈕：出現而且位置停住（連續兩張一樣，動畫結束）就馬上回傳 (畫面, 位置)；等不到回傳 (畫面, None)。"""
+    t0, last, img = time.time(), None, None
+    while time.time() - t0 < timeout:
+        img = adbctl.screenshot(fresh=False)
+        p = find(img, name, th)
+        if p and last and abs(p[0] - last[0]) <= 3 and abs(p[1] - last[1]) <= 3:
+            return img, p
+        last = p
+    return img, None
+
+
+def picked(img, before, x, y):
+    """一次編組：這隻角色右下角有沒有出現選取編號（跟點之前比，那一小塊變了）。"""
+    box = (slice(y + 18, y + 62), slice(x + 8, x + 62))
+    return np.abs(img[box].astype(int) - before[box].astype(int)).mean() > 12
+
+
+def pick_three(before, xs, y):
+    """連續點三隻，等「決定」出現；沒出現就只補點沒選到的（重複點會變成取消）。回傳 (畫面, 決定的位置)。"""
+    for x in xs:
+        adbctl.quick_tap(x, y)
+        time.sleep(0.15)
+    for _ in range(3):
+        img, p = wait_find("btn_decide", 0.9, 1.8)
+        if p:
+            return img, p
+        miss = [x for x in xs if not picked(img, before, x, y)]
+        log(f"  還沒出現「決定」，補點 {len(miss)} 隻")
+        for x in miss:
+            adbctl.quick_tap(x, y)
+            time.sleep(0.3)
+    return img, None
 
 
 def own_helper_card(img):
@@ -211,6 +241,9 @@ def snapshot(tag):
     return path
 
 
+INTRO_TAP = False         # 開場點畫面不會變快（2026-12-16 試過 3.1 對 3.9 秒，差距看不出來）
+
+
 def main(max_runs=99):
     adbctl.connect()
     adbctl.kill_capture_loops()
@@ -226,6 +259,10 @@ def main(max_runs=99):
     no_shooter_since = None
     blind_shot = False
     entering_at = 0           # 按下出擊的時間：進關動畫期間不認得的畫面只等，不點
+    hud_first = ready_at = intro_tap_at = 0    # 開場計時
+    no_enemy_since, ball_moved = None, False
+    adv_at, backs = 0, 0      # 上次點「冒險」的時間、連續按返回幾次
+    slow_check_at = 0         # 上次比對彈窗的時間（戰鬥中）
     solo_at = 0               # 上次點「單人」的時間
     scrolls = 0               # 找獎勵關卡時往下捲了幾次
     reshoots = 0              # 同一格連續重射幾次
@@ -236,6 +273,7 @@ def main(max_runs=99):
     bulk_done = True          # 從中途接手時不重編；選樓層後才設成 False
     bulk_tapped_at = None
     bulk_variant = 0
+    bulk_start = time.time()
 
     while True:
         # 上一張是戰鬥畫面才直接拿最新那張（換人馬上看到）；選單一律等點擊之後拍的新畫面
@@ -247,8 +285,28 @@ def main(max_runs=99):
         # 反過來說，認得出輪到誰 ＝ 沒有對話框，可以省掉每輪約 0.3 秒的對話框比對
         no_dialog_possible = bot.active_slot(img) is not None
 
+        # ---- 開場：已經進到戰鬥、還在等「輪到第 1 格」。只盯這一件事，不比對彈窗，一能射就射 ----
+        if entering_at and battle_view:
+            if not hud_first:
+                hud_first = now
+            if not no_dialog_possible and now - hud_first < 12:
+                if INTRO_TAP and runs % 2 and now - intro_tap_at > 0.5:   # 實驗：單數場點畫面，看開場會不會變快
+                    adbctl.tap(450, 400)
+                    intro_tap_at = now
+                time.sleep(0.03)
+                continue
+            if no_dialog_possible and not ready_at:
+                ready_at = now
+
         if battle_view:
             bot.TRACK.observe(bot.locate_by_order(img))      # 持續記住彈珠停的位置，被敵人蓋住時用
+
+        # ---- 戰鬥中、還沒輪到誰（滾動、換波）：緊盯換人，彈窗和金幣隔 0.8 秒才看一次，免得換人了還在比對 ----
+        if battle_view and not no_dialog_possible and not entering_at and last_slot is not None:
+            if now - slow_check_at < 0.8:
+                time.sleep(0.01)
+                continue
+            slow_check_at = now
 
         if not battle_view and find(img[560:800], "dlg_maint", 0.85):
             log("遊戲維護中，停止。維護結束後再重新啟動。")
@@ -294,6 +352,16 @@ def main(max_runs=99):
             if slot == last_slot:
                 # 射完很久都沒換人：彈珠沒動過（20 秒）或看不出來（60 秒）→ 當作沒射出去，重射
                 waited = now - shot_at if shot_at else 0
+                # 放開後彈珠有沒有動過：一直停在原地超過 3 秒＝遊戲沒收到這一發（例如換波動畫中），馬上重射
+                o = bot.shooter_pos(img, slot)
+                if o and shot_pos and not bot._near(o, shot_pos, 30):
+                    ball_moved = True
+                if o and not ball_moved and not blind_shot and waited > 3:
+                    reshoots += 1
+                    if reshoots <= 3:
+                        log(f"  第 {slot + 1} 格 3 秒沒動，重射（第 {reshoots} 次）")
+                        last_slot, shot_at = None, None
+                        continue
                 o = bot.shooter_pos(img, slot) if waited > 20 else None
                 still = o and (blind_shot or (shot_pos and bot._near(o, shot_pos, 25)))
                 if still or waited > 60:
@@ -313,7 +381,6 @@ def main(max_runs=99):
                 if now - odd_since < 1.5:
                     continue
             odd_slot = None
-            entering_at = 0
             if last_slot is not None:
                 reshoots = 0
             # 換人了：畫面上已經有這一格的標記就代表可以出手，立刻判斷；
@@ -323,9 +390,17 @@ def main(max_runs=99):
                 img = adbctl.screenshot()
                 if bot.active_slot(img) != slot:
                     continue
+            # 畫面上一隻敵人都沒有：多半是換波動畫，這時射遊戲不收。等敵人落下（最多 1.5 秒）
+            if not bot.detect_enemies(img) and not bot.detect_obstacles(img):
+                no_enemy_since = no_enemy_since or now
+                if now - no_enemy_since < 1.5:
+                    time.sleep(0.05)
+                    continue
+            no_enemy_since = None
             # 開場自動截模板不可靠（彈珠起始位置每層不同），改用 tpl/ 裡固定的模板
             first_turn = False
             turn += 1
+            seen_at = now                    # 看到輪到這一格的時間
             shooter, target, direction, balls = bot.plan(img, slot)
             bot.save_debug(img, turn, slot, shooter, target, balls)
             log(f"  第 {slot + 1} 格（{bot.SHOOTER_TYPE}）：{bot.LAST_AIM}，敵人 {len(bot.ENEMIES)} 隻")
@@ -361,6 +436,12 @@ def main(max_runs=99):
             if bot.shoot(direction, tag=f"{runs:02d}_{turn:03d}", slot=slot,
                          before=img, pos=shooter[:2] if shooter else None):
                 log(f"  第 {slot + 1} 格是集氣型，按到集氣條滿才放開")
+            if entering_at and ready_at:
+                log(f"    開場時間：出擊→進場 {hud_first - entering_at:.1f} 秒，進場→可以射 {ready_at - hud_first:.1f} 秒，"
+                    f"可以射→射出 {time.time() - ready_at:.1f} 秒{'（有點畫面）' if INTRO_TAP and runs % 2 else ''}")
+            entering_at = 0
+            log(f"    看到輪到第 {slot + 1} 格→射出 {time.time() - seen_at:.2f} 秒")
+            ball_moved = False
             shot_at = time.time()            # 放開之後才開始算（集氣時按住的時間不算）
             last_slot = slot
             time.sleep(0.8)                  # 等彈珠開始滾，之後持續看畫面，換人就馬上接
@@ -379,9 +460,7 @@ def main(max_runs=99):
             if now - hud_idle_since > 90:
                 log(f"戰鬥畫面卡住超過 90 秒（可能輸了要續關），停止。截圖：{snapshot('stuck')}")
                 return
-            if collect_coins(img):
-                continue
-            time.sleep(0.3)
+            collect_coins(img)
             continue
         hud_idle_since = None
         last_slot = None
@@ -392,6 +471,14 @@ def main(max_runs=99):
             log("  獲得獎勵 → OK")
             unknown_since = None
             tap_wait(img, *p)
+            continue
+
+        # 從訓練冒險換到霸者之塔：先按左上角返回，離開訓練清單
+        if MODE == "tower" and find(img, "hdr_training", 0.85):
+            state("離開訓練冒險清單（返回）")
+            in_battle = False
+            unknown_since = None
+            tap_wait(img, 72, 237)
             continue
 
         # ---- 選單 ----
@@ -409,53 +496,56 @@ def main(max_runs=99):
             tap_wait(img, *p)
             continue
 
-        # ---- 一次編組：選「持有」裡有編號的前三名 ----
+        # ---- 一次編組：選「持有」裡有編號的前三名（按一次編組 → 點三隻 → 決定，一路接著做）----
+        p = find(img, "btn_sortie") if not bulk_done else None
+        b = find(img, "btn_bulk", 0.85) if p else None
+        if b:
+            bulk_start = time.time()
+            adbctl.quick_tap(*b)
+            bulk_tapped_at = None
+            after, h = wait_find("hdr_owned", 0.85, 6)
+            if not h:
+                continue                     # 編組頁還沒打開：重看畫面，不能拿舊畫面直接出擊
+            img = after
         if find(img, "hdr_bulk", 0.9):
             p = find(img, "btn_decide", 0.9)
+            if not p and bulk_tapped_at is None and find(img, "hdr_owned", 0.85):
+                row_y = find(img, "hdr_owned", 0.85)[1] + 183
+                xs = BULK_VARIANTS[bulk_variant]
+                log(f"一次編組：點持有第 {[BULK_VARIANTS[0].index(x) + 1 if x in BULK_VARIANTS[0] else 4 for x in xs]} 隻（y={row_y}）")
+                bulk_tapped_at = time.time()
+                img, p = pick_three(img, xs, row_y)
             if p:
                 types = read_team_types(img, p)
                 bot.set_slot_types(types)
                 bot.NOT_CHARGE.clear()
                 log(f"一次編組：類型 {types}")
                 log("一次編組：決定")
-                adbctl.tap(*p)
+                adbctl.quick_tap(*p)
                 bulk_done = True
-                time.sleep(4)
+                wait_find("btn_sortie", 0.8, 8)
+                log(f"一次編組：共 {time.time() - bulk_start:.1f} 秒")
                 continue
             if bulk_tapped_at is None:
                 h = find(img, "hdr_owned", 0.85)
                 if not h:
                     log(f"一次編組畫面找不到「持有」，停止。截圖：{snapshot('bulk')}")
                     return
-                row_y = h[1] + 183
-                log(f"一次編組：點持有前三名（y={row_y}）")
-                xs = BULK_VARIANTS[bulk_variant]
-                log(f"  點第 {[BULK_VARIANTS[0].index(x) + 1 if x in BULK_VARIANTS[0] else 4 for x in xs]} 隻")
-                for x in xs:
-                    adbctl.tap(x, row_y)
-                    time.sleep(1.8)
-                bulk_tapped_at = time.time()
-                continue
             if time.time() - bulk_tapped_at > 10:
                 log(f"點了前三名後沒有出現「決定」，停止。截圖：{snapshot('bulk')}")
                 return
-            time.sleep(1)
+            time.sleep(0.2)
             continue
 
         p = find(img, "btn_sortie")
-        if p and not bulk_done:
-            b = find(img, "btn_bulk", 0.85)
-            if b:
-                adbctl.tap(*b)
-                bulk_tapped_at = None
-                time.sleep(4)
-                continue
         if p:
             if runs >= max_runs:
                 log(f"已打 {runs} 場，達到上限，停止。")
                 return
             runs += 1
             bot.TRACK.reset()
+            adbctl.warm_touch()              # 先接通觸控，第一發不用再等
+            hud_first = ready_at = intro_tap_at = 0
             log(f"第 {runs} 場：出擊")
             first_turn, in_battle, turn = True, False, 0
             entering_at, reshoots = now, 0
@@ -572,6 +662,10 @@ def main(max_runs=99):
                 log(f"已打 {runs} 場，達到上限，停止。")
                 return
             state("首頁 → 冒險")
+            if time.time() - adv_at < 5:     # 換頁動畫中再點，會點到下一頁同位置的圖示（神獸聖域）
+                time.sleep(0.2)
+                continue
+            adv_at, backs = time.time(), 0
             reward_at = 0                    # 回到選單了，之後不認得的畫面不再亂點
             in_battle = False
             tap_wait(img, *p)
@@ -581,11 +675,23 @@ def main(max_runs=99):
         is_unknown = True
         if not was_unknown or unknown_since is None:
             unknown_since = now
-        if now - entering_at < 60:
+        # 走錯頁：左上角有返回箭頭＝在選單裡（不是結算畫面），等 4 秒還是不認得就按返回
+        p = find(img, "btn_back", 0.85)
+        if p:
+            if now - unknown_since > 4 and backs < 3:
+                backs += 1
+                log(f"  不認得的選單，按返回（第 {backs} 次）。截圖：{snapshot('back')}")
+                in_battle, unknown_since = False, None
+                tap_wait(img, *p)
+                continue
+            if now - unknown_since <= 4:
+                time.sleep(0.3)
+                continue
+        if not p and now - entering_at < 60:
             state("進關動畫（等待）")
             time.sleep(0.3)
             continue
-        if in_battle and now - unknown_since < 60:
+        if not p and in_battle and now - unknown_since < 60:
             # 結算畫面（全螢幕、沒有 HUD）：點下方空白處往下走
             state("結算畫面（點擊往下）")
             adbctl.tap(450, 1300)
