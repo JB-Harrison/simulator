@@ -29,7 +29,7 @@ TPL = {n: T(n) for n in [
     "btn_detail", "badge_new", "btn_solo", "hdr_helper", "btn_sortie", "connecting", "loading", "loading2",
     "dlg_miracle", "dlg_giveup", "dlg_helperteam",
     "btn_bulk", "hdr_bulk", "hdr_owned", "btn_decide", "badge_cleared", "dlg_dup_helper",
-    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "badge_bonus",
+    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "badge_bonus",
 ]}
 
 # 開場隊形：四顆彈珠的位置（BATTLE 1 第一回合）
@@ -92,7 +92,7 @@ COSTS = {"tower": 35, "training": 6, "bonus": 1}   # 每場消耗的體力（用
 def stamina(img):
     """用畫面最上面的體力條長度估算體力；超過上限時條是滿的，回傳上限。"""
     row = img[128, 112:361].astype(int)
-    filled = ((row[:, 2] > 150) & (row[:, 1] < 170) & (row[:, 0] < 120)).sum()
+    filled = (row[:, 2] > 150).sum()      # 超過上限時會在橘紅和粉紅之間閃，所以只看紅色亮不亮
     return filled / len(row) * STAMINA_MAX
 
 
@@ -386,6 +386,14 @@ def main(max_runs=99):
         hud_idle_since = None
         last_slot = None
 
+        # 過完最後一關會多一個「獲得獎勵」視窗，只有 OK 可以按
+        p = find(img, "dlg_reward", 0.85) and find(img, "ok_clear")
+        if p:
+            log("  獲得獎勵 → OK")
+            unknown_since = None
+            tap_wait(img, *p)
+            continue
+
         # ---- 選單 ----
         if find(img, "connecting", 0.75) or find(img, "loading", 0.8) or find(img, "loading2", 0.8):
             unknown_since = None
@@ -532,7 +540,7 @@ def main(max_runs=99):
             time.sleep(1.2)
             continue
         if MODE == "training" and find(img, "hdr_training", 0.85):
-            news = [p for p, _ in find_all(img, "badge_new", 0.8) if p[1] > 300]
+            news = [p for p, _ in find_all(img, "badge_new", 0.7) if p[1] > 300]
             if not news:
                 log(f"訓練冒險找不到 NEW 的關卡，停止。截圖：{snapshot('notraining')}")
                 return
