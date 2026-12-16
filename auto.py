@@ -29,7 +29,7 @@ TPL = {n: T(n) for n in [
     "btn_detail", "badge_new", "btn_solo", "hdr_helper", "btn_sortie", "connecting", "loading", "loading2",
     "dlg_miracle", "dlg_giveup", "dlg_helperteam",
     "btn_bulk", "hdr_bulk", "hdr_owned", "btn_decide", "badge_cleared", "dlg_dup_helper",
-    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok",
+    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint",
 ]}
 
 # 開場隊形：四顆彈珠的位置（BATTLE 1 第一回合）
@@ -222,6 +222,8 @@ def main(max_runs=99):
     reward_at = 0
     no_shooter_since = None
     blind_shot = False
+    entering_at = 0           # 按下出擊的時間：進關動畫期間不認得的畫面只等，不點
+    reshoots = 0              # 同一格連續重射幾次
     is_unknown = False
     in_battle = True   # 啟動時一律當作「可能剛打完」：結算畫面會被點過去，選單畫面本來就認得
     hud_idle_since = None
@@ -239,6 +241,10 @@ def main(max_runs=99):
         # 對話框出現時背景會變暗，隊伍欄「輪到誰」就認不出來；
         # 反過來說，認得出輪到誰 ＝ 沒有對話框，可以省掉每輪約 0.3 秒的對話框比對
         no_dialog_possible = bot.active_slot(img) is not None
+
+        if not battle_view and find(img[560:800], "dlg_maint", 0.85):
+            log("遊戲維護中，停止。維護結束後再重新啟動。")
+            return
 
         # ---- 一次編組選到的角色和好友幫手重複，無法出擊 → 換下一組重編 ----
         if no_dialog_possible is False and find(img, "dlg_dup_helper", 0.85):
@@ -278,16 +284,18 @@ def main(max_runs=99):
         if slot is not None:
             unknown_since = hud_idle_since = None
             if slot == last_slot:
-                # 射完 20 秒都沒換人，「1st」標記還停在射之前的位置 → 剛才那一發沒射出去（遊戲還不接受操作），重射
-                if shot_at and now - shot_at > 20 and (shot_pos or blind_shot):
-                    o = bot.locate_by_order(img).get(1)
-                    # 盲射（沒看到射手就射）的那一發：20 秒後還是同一格、而且現在看得到「1st」，就當沒射出去
-                    if o and (blind_shot or (o[0] - shot_pos[0]) ** 2 + (o[1] - shot_pos[1]) ** 2 < 25 ** 2):
-                        log(f"  第 {slot + 1} 格好像沒射出去，重射")
-                        last_slot, shot_at, blind_shot = None, None, False
-                        continue
-                    if o:
-                        shot_pos = None      # 有動過了，不用再檢查
+                # 射完很久都沒換人：彈珠沒動過（20 秒）或看不出來（60 秒）→ 當作沒射出去，重射
+                waited = now - shot_at if shot_at else 0
+                o = bot.shooter_pos(img, slot) if waited > 20 else None
+                still = o and (blind_shot or (shot_pos and bot._near(o, shot_pos, 25)))
+                if still or waited > 60:
+                    reshoots += 1
+                    if reshoots > 3:
+                        log(f"同一格重射 3 次還是沒換人，停止。截圖：{snapshot('stuck')}")
+                        return
+                    log(f"  第 {slot + 1} 格好像沒射出去，重射（第 {reshoots} 次）")
+                    last_slot, shot_at, blind_shot = None, None, False
+                    continue
                 collect_coins(img)           # 不再額外睡：截圖本身就要 0.6 秒，馬上看下一張
                 continue
             # 不是照順序的下一格（例如必殺技「OK」的發光讓別格看起來像輪到）：要連續看到 1.5 秒才相信
@@ -297,9 +305,12 @@ def main(max_runs=99):
                 if now - odd_since < 1.5:
                     continue
             odd_slot = None
-            # 換人了：畫面上已經有「1st」標記就代表可以出手，立刻判斷；
+            entering_at = 0
+            if last_slot is not None:
+                reshoots = 0
+            # 換人了：畫面上已經有這一格的標記就代表可以出手，立刻判斷；
             # 沒有標記（可能還在換人動畫）才再截一張確認
-            if 1 not in bot.locate_by_order(img):
+            if bot.shooter_pos(img, slot) is None:
                 time.sleep(0.15)
                 img = adbctl.screenshot()
                 if bot.active_slot(img) != slot:
@@ -321,18 +332,22 @@ def main(max_runs=99):
                     time.sleep(0.5)
                     continue
                 no_shooter_since = no_shooter_since or now
-                if now - no_shooter_since < 8:         # 換波的「NEXT」動畫也會暫時看不到標記，多等一下
+                # 別顆的標記都看得到＝不是過場動畫，只是這顆被擋住，不用等太久；
+                # 都看不到則可能是換波的「NEXT」動畫，多等一下
+                limit = 3 if len(bot.locate_by_order(img)) >= 2 else 8
+                if now - no_shooter_since < limit:
                     log(f"  第 {slot + 1} 格：找不到射手，等一下再看")
                     turn -= 1
                     time.sleep(0.3)
                     continue
-                # 等了 8 秒還是看不到「1st」（例如射手躲在王後面、標記被擋住）：照預設方向射，不要一直卡著
-                log(f"  第 {slot + 1} 格：找不到射手超過 8 秒，往預設方向射")
+                # 等了一陣子標記和彈珠都看不到（例如射手整顆躲在王後面）：照預設方向射，不要一直卡著
+                log(f"  第 {slot + 1} 格：找不到射手超過 {limit} 秒，往預設方向射")
                 direction = (0.3, 1)
-            blind_shot = no_shooter_since is not None
+                blind_shot = True
+            else:
+                blind_shot = False
             no_shooter_since = None
-            o = bot.locate_by_order(img).get(1)
-            shot_pos = o[:2] if o else None
+            shot_pos = bot.shooter_pos(img, slot)
             if bot.shoot(direction, tag=f"{runs:02d}_{turn:03d}", slot=slot):
                 log(f"  第 {slot + 1} 格是集氣型，按到集氣條滿才放開")
             shot_at = time.time()            # 放開之後才開始算（集氣時按住的時間不算）
@@ -381,7 +396,7 @@ def main(max_runs=99):
             if p:
                 types = read_team_types(img, p)
                 bot.set_slot_types(types)
-                bot.NOT_CHARGE.clear(); bot.CHARGE_MODEL.clear(); bot.CHARGE_SAMPLES.clear()
+                bot.NOT_CHARGE.clear()
                 log(f"一次編組：類型 {types}")
                 log("一次編組：決定")
                 adbctl.tap(*p)
@@ -422,7 +437,8 @@ def main(max_runs=99):
                 return
             runs += 1
             log(f"第 {runs} 場：出擊")
-            first_turn, in_battle, turn = True, True, 0
+            first_turn, in_battle, turn = True, False, 0
+            entering_at, reshoots = now, 0
             tap_wait(img, *p, timeout=10)
             continue
 
@@ -522,6 +538,10 @@ def main(max_runs=99):
         is_unknown = True
         if not was_unknown or unknown_since is None:
             unknown_since = now
+        if now - entering_at < 60:
+            state("進關動畫（等待）")
+            time.sleep(0.3)
+            continue
         if in_battle and now - unknown_since < 60:
             # 結算畫面（全螢幕、沒有 HUD）：點下方空白處往下走
             state("結算畫面（點擊往下）")

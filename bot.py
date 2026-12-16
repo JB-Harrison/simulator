@@ -77,7 +77,8 @@ ORDER_TPL_HALF = {i: cv2.resize(t, None, fx=0.5, fy=0.5, interpolation=cv2.INTER
 
 
 def locate_by_order(img, th=0.55):
-    """回傳 {出手順序: (x, y)}，用紅字順序標記找彈珠位置。1 就是這回合的射手。"""
+    """回傳 {格子編號 1~4: (x, y, 分數)}。標記固定跟著角色：隊伍欄第 k 格永遠是「k」，
+    不會隨回合改變，所以這回合的射手是 order[slot + 1]，不是 order[1]。"""
     y0, y1 = BOARD
     m = cv2.resize(red_mask(img[y0:y1]), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)  # 縮小一半比對，快 4 倍
     out = {}
@@ -129,7 +130,8 @@ def locate_balls(img):
         tpl = TPL[name]
         h, w = tpl.shape[:2]
         res = cv2.matchTemplate(board, tpl, cv2.TM_CCOEFF_NORMED)
-        found[name] = [(x + w // 2, y + h // 2 + y0, s)
+        dy = CHARS[name].get("ball_dy", 0)
+        found[name] = [(x + w // 2, y + h // 2 + y0 + dy, s)
                        for (x, y), s in peaks(res, PARTY.count(name))]
     return found
 
@@ -168,48 +170,42 @@ def plan(img, slot):
         PARTY[:] = party
     SHOOTER_TYPE = SLOT_TYPES[slot] if SLOT_TYPES[slot] != "?" else \
         char_type(party[slot] if party[slot] else PARTY[slot])
-    ENEMIES = [] if SHOOTER_TYPE == "貫通" else detect_enemies(img)
+    ENEMIES = [] if SHOOTER_TYPE == "貫通" else detect_obstacles(img)
     return _plan(img, slot)
 
 
+def _near(a, b, r):
+    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 < r * r
+
+
+def shooter_pos(img, slot):
+    """這一格彈珠上的標記位置；被擋住看不到時回傳 None。"""
+    p = locate_by_order(img).get(slot + 1)
+    return p[:2] if p else None
+
+
 def _plan(img, slot):
-    """決定射擊方向，回傳 (shooter, target, (ux, uy))。"""
-    party = detect_party(img)
-    if all(party):
-        PARTY[:] = party
+    """決定射擊方向，回傳 (shooter, target, (ux, uy), balls)。PARTY 由 plan() 先更新好。"""
+    global LAST_AIM
+    LAST_AIM = "找不到射手"
     order = locate_by_order(img)
-    # 四個回合標記都找到了，就不用再跑比較慢的彈珠模板
+    # 四個標記都找到了，就不用再跑比較慢的彈珠模板
     balls = {} if len(order) >= 4 else locate_balls(img)
+    # 模板找到、但附近沒有標記的彈珠（標記被王或特效擋住的那幾顆）
+    extra = [(n, b) for n, bs in balls.items() for b in bs
+             if not any(_near(p, b, 70) for p in order.values())]
+    balls = {**balls, "order": list(order.values())}
 
-    # 優先用回合順序標記：1st 是射手，其餘是隊友；再補上模板找到、但不在標記附近的彈珠
-    if 1 in order:
-        shooters = [order[1]]
-        targets = [v for k, v in order.items() if k != 1]
-        for bs in balls.values():
-            for b in bs:
-                near = [p for p in order.values() if (p[0] - b[0]) ** 2 + (p[1] - b[1]) ** 2 < 70 ** 2]
-                if not near:
-                    targets.append(b)
-        balls = {**balls, "order": list(order.values())}
-        return aim(shooters, targets, balls)
-
-    me = PARTY[slot]
-    mine = balls.get(me, [])
-    if not mine:
-        return None, None, None, balls
-
-    if len(mine) == 1:
-        shooters = [mine[0]]
-    else:
-        # 同角色有兩顆：用金色光圈判斷，差距不明顯就兩個都列入考慮
-        rings = sorted(((gold_ring(img, x, y), (x, y, s)) for x, y, s in mine), reverse=True)
-        if rings[0][0] > 1.6 * max(rings[1][0], 1):
-            shooters = [rings[0][1]]
-        else:
-            shooters = [b for _, b in rings]
-
-    targets = [b for n, bs in balls.items() for b in bs if b not in shooters]
-    return aim(shooters, targets, balls)
+    me = order.get(slot + 1)
+    if me is None:
+        mine = [b for n, b in extra if n == PARTY[slot]]
+        if not mine:
+            return None, None, None, balls
+        # 同角色有兩顆都沒標記：用金色光圈判斷輪到誰
+        me = max(mine, key=lambda b: gold_ring(img, b[0], b[1])) if len(mine) > 1 else mine[0]
+    targets = [v for k, v in order.items() if k != slot + 1]
+    targets += [b for _, b in extra if not _near(b, me, 70)]
+    return aim([me], targets, balls)
 
 
 ENEMIES = []           # 這一回合偵測到的敵人 (x, y, r)，由 plan() 更新
@@ -232,6 +228,57 @@ def detect_enemies(img):
         if 30 <= w <= 110 and 3 <= hh <= 16 and w / hh >= 3.5 and a >= 0.6 * w * hh:
             out.append((x + w / 2, y + hh / 2 - 65, ENEMY_R))
     return out
+
+
+def detect_digits(img):
+    """敵人身上的攻擊倒數數字（青／紅／黃字、外面一圈黑邊），回傳中心點。"""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    h, s_, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    dark = (v < 70).astype(np.uint8)
+    out = []
+    for m in ((h >= 86) & (h <= 98) & (s_ > 170) & (v > 170),
+              ((h <= 4) | (h >= 174)) & (s_ > 170) & (v > 110),
+              (h >= 24) & (h <= 32) & (s_ > 150) & (v > 190)):
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8))
+        for i in range(1, n):
+            x, y, w, hh, a = (int(q) for q in st[i])
+            if not (26 <= hh <= 62 and 8 <= w <= 40 and 190 < y < 1120 and a > 0.25 * w * hh):
+                continue
+            ya, xa = max(0, y - 5), max(0, x - 5)
+            comp = (lab[ya:y + hh + 5, xa:x + w + 5] == i).astype(np.uint8)
+            ring = cv2.dilate(comp, np.ones((7, 7), np.uint8)) - comp
+            if dark[ya:y + hh + 5, xa:x + w + 5][ring > 0].mean() > 0.52:
+                out.append((x + w // 2, y + hh // 2))
+    return out
+
+
+BOSS_TPL = cv2.imread(os.path.join(HERE, "tpl", "boss_text.png"))
+
+
+def boss_bar(img):
+    """畫面右上角有沒有「BOSS」字樣（王的血條）。"""
+    return cv2.matchTemplate(img[110:190, 740:895], BOSS_TPL, cv2.TM_CCOEFF_NORMED).max() > 0.7
+
+
+def detect_obstacles(img):
+    """小怪（腳下血條）＋ 王。王的血條在畫面最上方，改用牠身上的倒數數字群定位。"""
+    small = detect_enemies(img)
+    allies = [p for p in locate_by_order(img).values()]
+    left = [d for d in detect_digits(img)
+            if not any(_near(d, e, 115) for e in small) and not any(_near(d, p, 80) for p in allies)]
+    groups = []
+    for d in left:                                   # 相距 270 像素內的數字算同一隻
+        hit = [g for g in groups if any(_near(d, q, 270) for q in g)]
+        groups = [g for g in groups if g not in hit] + [sum(hit, []) + [d]]
+    boss = boss_bar(img)
+    for k, g in enumerate(sorted(groups, key=len, reverse=True)):
+        x, y = np.mean(g, axis=0)
+        wide = max(np.ptp(g, axis=0)) > 100          # 小怪的兩個數字相距約 85，王的散得更開
+        small.append((float(x), float(y), BOSS_R if wide or (boss and k == 0) else ENEMY_R))
+    return small
+
+
+BOSS_R = 120
 
 
 def simulate_all(start, dirs, others, enemies=()):
@@ -388,28 +435,18 @@ def gauge_fill(img):
     return idx[-1] / len(lit)
 
 
-RELEASE_LEAD = 0.15        # 預測滿格前提早多少秒放開（太晚就調大，太早就調小）
-CHARGE_MODEL = {}          # 每一格記住的集氣週期 (T, c, p)
-NOT_CHARGE = {}            # 確認過不是集氣型的格子（每換一次隊伍要清掉）
-CHARGE_SAMPLES = {}        # 每一格累積的 (τ, 比例) 樣本，越打越準
+NOT_CHARGE = {}            # 每一格連續幾次沒出現集氣條；2 次以上才當作不是集氣型（換隊伍要清掉）
+# 集氣曲線（2026-12-15 的 44 次紀錄）：比例 = (經過時間 / CHARGE_T) ** CHARGE_P，越後面漲越快
+CHARGE_T, CHARGE_P = 0.50, 3.3
+RELEASE_LEAD = 0.01        # 比滿格提早多少秒放開（畫面上看到超過就調大，不滿就調小）
 
 
-def fit_charge(samples):
-    """samples: [(τ, f)]，τ 是按下後的秒數。
-    模型：f = (((τ - c) mod T) / T) ** p，每 T 秒滿一次。回傳 (T, c, p, 誤差)。"""
-    best = None
-    for p in (1.0, 1.5, 2.0, 2.5):
-        for c10 in range(-20, 9):
-            c = c10 * 0.08
-            for T100 in range(80, 400, 2):
-                T = T100 / 100
-                err = 0.0
-                for tau, f in samples:
-                    x = tau - c
-                    err += (((x % T) / T) ** p - f) ** 2
-                if best is None or err < best[3]:
-                    best = (T, c, p, err)
-    return best
+def predict_full(run):
+    """run: [(時間, 比例)]，用集氣曲線推算滿格的時間；樣本不夠（都太低）回傳 None。"""
+    pts = [(t, f) for t, f in run if f > 0.05][-3:]
+    if not pts:
+        return None
+    return float(np.mean([t + CHARGE_T * (1 - f ** (1 / CHARGE_P)) for t, f in pts]))
 
 
 STRIP_Y0, STRIP_ROWS = 100, 60          # 集氣時只串流畫面最上方這一條（約 0.12 秒一張）
@@ -452,7 +489,7 @@ def shoot(direction, tag="shot", slot=None):
     for k in (0.35, 0.7, 1.0):
         adbctl.touch_move(cx - ux * DRAG * k, cy - uy * DRAG * k)
     t0 = time.time()
-    if NOT_CHARGE.get(slot):
+    if NOT_CHARGE.get(slot, 0) >= 2:
         time.sleep(0.05)                             # 這一格已經確認不是集氣型：拖完直接放開
         adbctl.touch_up()
         return False
@@ -487,25 +524,19 @@ def shoot(direction, tag="shot", slot=None):
             if f >= GAUGE_FULL:
                 reason = f"看到 {f:.2f}"
                 break
-            if len(run) >= 3 and f > 0.4:
-                ts = np.array([p_[0] for p_ in run[-4:]]); fs = np.array([p_[1] for p_ in run[-4:]])
-                c = np.polyfit(ts - ts[-1], fs, 2 if len(ts) >= 3 else 1)
-                # 算出這一輪到 1.0 的時間
-                roots = [r.real for r in np.roots(c - np.array([0] * (len(c) - 1) + [1.0]))
-                         if abs(r.imag) < 1e-6 and r.real > -0.05]
-                if roots:
-                    t_full = ts[-1] + min(roots)
-                    wait = t_full - time.time() - TOUCH_LAT
-                    if wait < 0.13:                  # 下一張畫面來之前就會滿：算好時間放開
-                        time.sleep(max(0.0, wait))
-                        reason = f"預測滿格（最後看到 {f:.2f}）"
-                        break
+            t_full = predict_full(run)
+            if t_full is not None:
+                wait = t_full - RELEASE_LEAD - TOUCH_LAT - time.time()
+                if wait < 0.13:                      # 下一張畫面來之前就會滿：算好時間放開
+                    time.sleep(max(0.0, wait))
+                    reason = f"預測滿格（最後看到 {f:.2f}，誤差 {(time.time() + TOUCH_LAT - t_full) * 1000:+.0f} 毫秒）"
+                    break
     finally:
         adbctl.touch_up()
         stream.close()
         adbctl.resume_stream()
-    if slot is not None and not charging:
-        NOT_CHARGE[slot] = True
+    if slot is not None:
+        NOT_CHARGE[slot] = 0 if charging else NOT_CHARGE.get(slot, 0) + 1
     if charging:
         print(f"    集氣：{reason}，按了 {time.time() - t0:.2f} 秒，過程 {samples}", flush=True)
     return charging
@@ -518,6 +549,8 @@ def save_debug(img, n, slot, shooter, target, balls):
             cv2.circle(dbg, (x, y), 60, (0, 255, 0), 3)
             cv2.putText(dbg, f"{name} {s:.2f}", (x - 60, y - 65),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    for x, y, r in ENEMIES:
+        cv2.circle(dbg, (int(x), int(y)), int(r), (0, 0, 255), 3)
     if shooter and target:
         cv2.arrowedLine(dbg, shooter[:2], target[:2], (0, 0, 255), 5)
     cv2.putText(dbg, f"turn {n} slot {slot + 1}", (20, 90),

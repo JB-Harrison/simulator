@@ -44,7 +44,8 @@
   "c8": {
     "name": "紫髮偶像(助戰)",
     "portrait": "chars/c8_portrait.png",
-    "ball": null,
-    "type": "?"
+    "ball": "chars/c8_ball.png",
+    "type": "?",
+    "ball_dy": -8
   }
 }
