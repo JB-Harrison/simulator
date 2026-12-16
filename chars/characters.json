@@ -93,17 +93,24 @@
     "name": "未命名13",
     "portrait": "chars/c13_portrait.png",
     "type": "反射",
-    "charge": true
+    "charge": true,
+    "full_at": 0.43,
+    "full_miss": 0
   },
   "c14": {
     "name": "未命名14",
     "portrait": "chars/c14_portrait.png",
-    "type": "?",
-    "charge": true
+    "type": "貫通",
+    "charge": true,
+    "full_at": 0.43,
+    "full_miss": 1
   },
   "c15": {
     "name": "未命名15",
     "portrait": "chars/c15_portrait.png",
-    "type": "?"
+    "type": "貫通",
+    "full_at": 0.393,
+    "full_miss": 0,
+    "charge": true
   }
 }

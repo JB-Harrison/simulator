@@ -15,6 +15,7 @@ import numpy as np
 
 import adbctl
 import bot
+from stages import mikai_9, mikai_10
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOTS = os.path.join(HERE, "log")
@@ -268,6 +269,19 @@ def snapshot(tag):
 
 
 INTRO_TAP = False         # 開場點畫面不會變快（2026-12-16 試過 3.1 對 3.9 秒，差距看不出來）
+
+
+STAGES = {9: mikai_9, 10: mikai_10}        # 有專屬打法的未開之大地據點
+
+
+def set_stage(img=None, force=None):
+    """這一關有專屬打法就換上，沒有就用共通打法。只看未開之大地的標題「據點N」；force＝直接指定據點。"""
+    stage = STAGES.get(force)
+    if stage is None and flow("path") == "mikai" and img is not None:
+        stage = next((m for m in STAGES.values() if m.is_stage(img)), None)
+    bot.STAGE_AIM = stage.aim if stage else None
+    if stage:
+        log(f"  這一關用專屬打法：{stage.NAME}")
 
 
 def main(max_runs=99, keep_team=False):
@@ -596,6 +610,8 @@ def main(max_runs=99, keep_team=False):
             runs += 1
             bot.TRACK.reset()
             bot.new_battle()
+            set_stage(img)
+            snapshot("sortie")               # 記下這場用的隊伍
             adbctl.warm_touch()              # 先接通觸控，第一發不用再等
             hud_first = ready_at = intro_tap_at = 0
             log(f"第 {runs} 場：出擊")
@@ -661,7 +677,7 @@ def main(max_runs=99, keep_team=False):
                 return
             log(f"選樓層 {pos}")
             in_battle = False                # 已經在選單裡：之後不認得的畫面不能當結算畫面亂點
-            bulk_done = not flow("bulk")
+            bulk_done = not flow("bulk") or (keep_team and runs == 0)   # keep：第一場沿用上次編好的隊伍
             bulk_variant = 0
             adbctl.tap(*pos)
             # 等「單人/多人」視窗彈出來（彈出動畫中認不出來，所以多等幾張），
@@ -818,6 +834,9 @@ if __name__ == "__main__":
         sys.exit(f"不認得的模式 {mode}，可用：{', '.join(MODES)}")
     globals()["MODE"] = mode
     print(f"模式：{MODES[mode]}")
+    for n in STAGES:                # 已經在戰鬥中才啟動時用 stage9、stage10；從選單進場會自己認
+        if f"stage{n}" in args:
+            set_stage(force=n)
     keep = "keep" in args           # keep＝第一場用畫面上已經編好的隊伍，不重新編組
-    args = [a for a in args if a != "keep"]
+    args = [a for a in args if a != "keep" and not a.startswith("stage")]
     main(int(args[0]) if args else 99, keep)

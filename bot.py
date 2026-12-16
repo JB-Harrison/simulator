@@ -367,9 +367,12 @@ def _plan(img, slot):
         return None, None, None, balls
     targets = [v for k, v in order.items() if k != slot + 1]
     targets += [v[0] for k, v in HIDDEN.items() if k != slot + 1]
+    if STAGE_AIM:                                  # 有特殊機制的關卡用自己的瞄準（stages/），沒有就用共通打法
+        return STAGE_AIM(img, me, targets, balls)
     return aim([me], targets, balls)
 
 
+STAGE_AIM = None       # 特殊關卡的瞄準函式，由 auto.py 依關卡設定；None＝共通打法
 ENEMIES = []           # 這一回合偵測到的敵人 (x, y, r)，由 plan() 更新
 ENEMY_R = 55
 LAST_AIM = ""
