@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+# 執行紀錄、除錯截圖
+log/
+# 測試時的截圖（模板在 tpl/、chars/）
+/*.png
+# 手動備份、一次性測試
+backup_*/
+probe*.py

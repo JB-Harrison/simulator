@@ -1,0 +1,230 @@
+import gzip
+import struct
+"""adb 操作 BlueStacks 的小工具：截圖、點擊、拖曳。"""
+import subprocess
+import time
+
+import cv2
+import numpy as np
+
+ADB = r"C:\Users\a0989\AppData\Local\Android\Sdk\platform-tools\adb.exe"
+SERIAL = "emulator-5554"
+
+
+def adb(*args, capture=False):
+    cmd = [ADB, "-s", SERIAL, *args]
+    if capture:
+        return subprocess.run(cmd, capture_output=True, check=True).stdout
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def connect():
+    subprocess.run([ADB, "connect", SERIAL], capture_output=True)
+
+
+class _FrameStream:
+    """背景持續截圖：模擬器裡一直 screencap | gzip -1，這裡一直解壓，隨時保留最新一張。"""
+    NEED = 900 * 1600 * 4 + 16
+
+    def __init__(self):
+        import threading
+        self.lock = threading.Condition()
+        self.latest = None          # (收到的時間, 影像)
+        self.alive = True
+        self.paused = False
+        self.proc = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def pause(self):
+        """集氣時暫停，讓集氣條的串流跑得更快。"""
+        self.paused = True
+        if self.proc:
+            self.proc.kill()
+
+    def resume(self):
+        self.paused = False
+
+    def _run(self):
+        import zlib
+        while self.alive:
+            if self.paused:
+                time.sleep(0.05)
+                continue
+            p = subprocess.Popen([ADB, "-s", SERIAL, "exec-out", "while screencap | gzip -1; do :; done"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.proc = p
+            d, buf = zlib.decompressobj(31), bytearray()
+            try:
+                while self.alive:
+                    data = p.stdout.read1(1 << 18)
+                    if not data:
+                        break
+                    while data:
+                        buf += d.decompress(data)
+                        if d.eof:
+                            data, d = d.unused_data, zlib.decompressobj(31)
+                        else:
+                            data = b""
+                    while len(buf) >= self.NEED:
+                        raw = bytes(buf[:self.NEED]); del buf[:self.NEED]
+                        px = np.frombuffer(raw, np.uint8, offset=16).reshape(1600, 900, 4)
+                        img = cv2.cvtColor(px, cv2.COLOR_RGBA2BGR)
+                        with self.lock:
+                            self.latest = (time.time(), img)
+                            self.lock.notify_all()
+            except Exception:
+                pass
+            finally:
+                p.kill()
+            if not self.paused:
+                time.sleep(0.5)
+
+    def get(self, newer_than, timeout=3.0):
+        end = time.time() + timeout
+        with self.lock:
+            while self.latest is None or self.latest[0] <= newer_than:
+                left = end - time.time()
+                if left <= 0:
+                    return None
+                self.lock.wait(left)
+            self.last_given = self.latest[0]
+            return self.latest[1]
+
+    last_given = 0.0
+
+
+_stream = None
+
+
+def screenshot(fresh=True):
+    """fresh=True：等一張「呼叫之後才拍」的畫面（點了按鈕之後要看結果時用）。
+    fresh=False：拿手上最新的一張（戰鬥中一直看畫面時用，幾乎不用等）。"""
+    global _stream
+    if _stream is None:
+        _stream = _FrameStream()
+    now = time.time()
+    # fresh=False 也不重複給同一張：至少要比上次給的新
+    img = _stream.get(now + 0.25 if fresh else max(now - 0.6, _stream.last_given))
+    if img is not None:
+        return img
+    return _screenshot_direct()
+
+
+def _screenshot_direct():
+    """回傳 BGR 影像（900x1600）。
+    用原始畫面 + gzip -1 壓縮傳回來（約 0.5 秒），比 PNG（約 0.75 秒）快；失敗時退回 PNG。"""
+    try:
+        raw = gzip.decompress(adb("exec-out", "screencap | gzip -1", capture=True))
+        w, h = struct.unpack_from("<II", raw, 0)
+        px = np.frombuffer(raw, np.uint8, count=w * h * 4, offset=len(raw) - w * h * 4)
+        return cv2.cvtColor(px.reshape(h, w, 4), cv2.COLOR_RGBA2BGR)
+    except Exception:
+        raw = adb("exec-out", "screencap", "-p", capture=True)
+        img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError("截圖失敗")
+        return img
+
+
+def tap(x, y):
+    # 遊戲吃不到瞬間的 tap，改成按住約 0.15 秒
+    swipe(x, y, x + 1, y + 1, 150)
+
+
+def swipe(x1, y1, x2, y2, ms=400):
+    adb("shell", "input", "swipe", str(int(x1)), str(int(y1)),
+        str(int(x2)), str(int(y2)), str(int(ms)))
+
+
+# ---- 直接對 BlueStacks Virtual Touch 送觸控事件，可以自己決定何時放開 ----
+TOUCH_DEV = "/dev/input/event4"
+SCREEN_W, SCREEN_H = 900, 1600
+
+
+def _raw(x, y):
+    # 實測：畫面 X ↔ 原始 Y（同向），畫面 Y ↔ 原始 X（反向），範圍 0..32767
+    rx = int((SCREEN_H - y) / SCREEN_H * 32767)
+    ry = int(x / SCREEN_W * 32767)
+    return rx, ry
+
+
+_shell = None
+
+
+def _send(events):
+    """用一條常駐的 adb shell 送觸控事件：比每次重開 adb 快很多（放開要準）。"""
+    global _shell
+    cmds = "; ".join(f"sendevent {TOUCH_DEV} {t} {c} {v}" for t, c, v in events)
+    for _ in range(2):
+        if _shell is None or _shell.poll() is not None:
+            _shell = subprocess.Popen([ADB, "-s", SERIAL, "shell"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            _shell.stdin.write((cmds + "\n").encode())
+            _shell.stdin.flush()
+            return
+        except OSError:
+            _shell = None
+
+
+def touch_down(x, y):
+    rx, ry = _raw(x, y)
+    _send([(3, 57, 9), (3, 53, rx), (3, 54, ry), (1, 330, 1), (0, 0, 0)])
+
+
+def touch_move(x, y):
+    rx, ry = _raw(x, y)
+    _send([(3, 53, rx), (3, 54, ry), (0, 0, 0)])
+
+
+def touch_up():
+    _send([(3, 57, -1), (1, 330, 0), (0, 0, 0)])
+
+
+def circle(cx=450, cy=640, r=260, steps=10, ms=70):
+    """在畫面上畫一圈（用一串連續的短拖曳近似），撿掉落的金幣。"""
+    import math
+    pts = [(cx + r * math.cos(2 * math.pi * i / steps),
+            cy + r * math.sin(2 * math.pi * i / steps)) for i in range(steps + 1)]
+    cmds = "; ".join(f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {ms}"
+                     for (x1, y1), (x2, y2) in zip(pts, pts[1:]))
+    adb("shell", cmds)
+
+
+def find(img, template, threshold=0.8):
+    """模板比對，找到回傳中心點 (x, y)，否則 None。"""
+    res = cv2.matchTemplate(img, template, cv2.TM_CCOEFF_NORMED)
+    _, score, _, loc = cv2.minMaxLoc(res)
+    if score < threshold:
+        return None
+    h, w = template.shape[:2]
+    return loc[0] + w // 2, loc[1] + h // 2
+
+
+def wait_and_tap(template, timeout=30, threshold=0.8, interval=1.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        pos = find(screenshot(), template, threshold)
+        if pos:
+            tap(*pos)
+            return True
+        time.sleep(interval)
+    return False
+
+
+def pause_stream():
+    if _stream:
+        _stream.pause()
+
+
+def resume_stream():
+    if _stream:
+        _stream.resume()
+
+
+def kill_capture_loops():
+    """清掉模擬器裡殘留的連續截圖迴圈（以前的版本關不乾淨，會越積越多拖慢截圖）。"""
+    try:
+        adb("shell", "pkill -9 -f 'screencap' ; true", capture=True)
+    except Exception:
+        pass
