@@ -1,6 +1,6 @@
+"""adb 操作 BlueStacks 的小工具：截圖、點擊、拖曳。"""
 import gzip
 import struct
-"""adb 操作 BlueStacks 的小工具：截圖、點擊、拖曳。"""
 import subprocess
 import time
 
@@ -148,23 +148,25 @@ def _raw(x, y):
     return rx, ry
 
 
-_shell = None
+_pipe = None
 
 
 def _send(events):
-    """用一條常駐的 adb shell 送觸控事件：比每次重開 adb 快很多（放開要準）。"""
-    global _shell
-    cmds = "; ".join(f"sendevent {TOUCH_DEV} {t} {c} {v}" for t, c, v in events)
+    """觸控事件直接寫進觸控裝置（常駐的 cat 通道），約 4 毫秒就到。
+    以前用 sendevent，每個事件要另開一個程式（約 55 毫秒），放開會晚 0.15 秒以上，集氣常常錯過滿格。"""
+    global _pipe
+    data = b"".join(struct.pack("<qqHHi", 0, 0, t, c, v) for t, c, v in events)     # 64 位元的 input_event
     for _ in range(2):
-        if _shell is None or _shell.poll() is not None:
-            _shell = subprocess.Popen([ADB, "-s", SERIAL, "shell"], stdin=subprocess.PIPE,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if _pipe is None or _pipe.poll() is not None:
+            _pipe = subprocess.Popen([ADB, "-s", SERIAL, "exec-in", f"cat > {TOUCH_DEV}"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.3)                     # 等通道接好
         try:
-            _shell.stdin.write((cmds + "\n").encode())
-            _shell.stdin.flush()
+            _pipe.stdin.write(data)
+            _pipe.stdin.flush()
             return
         except OSError:
-            _shell = None
+            _pipe = None
 
 
 def touch_down(x, y):

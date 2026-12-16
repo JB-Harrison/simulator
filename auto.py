@@ -4,7 +4,7 @@
 戰鬥中每回合彈向隊友；過關後點過結算，再進下一層。
 遇到不認得的畫面（體力不足、續關、各種彈窗）就停下來並截圖，絕不按續關或用寶珠。
 
-用法：python auto.py [最多打幾場]
+用法：python auto.py [tower|training|bonus] [最多打幾場]
 """
 import os
 import sys
@@ -29,7 +29,7 @@ TPL = {n: T(n) for n in [
     "btn_detail", "badge_new", "btn_solo", "hdr_helper", "btn_sortie", "connecting", "loading", "loading2",
     "dlg_miracle", "dlg_giveup", "dlg_helperteam",
     "btn_bulk", "hdr_bulk", "hdr_owned", "btn_decide", "badge_cleared", "dlg_dup_helper",
-    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint",
+    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "badge_bonus",
 ]}
 
 # 開場隊形：四顆彈珠的位置（BATTLE 1 第一回合）
@@ -86,7 +86,7 @@ BULK_VARIANTS = [(112, 275, 438), (112, 275, 601), (112, 438, 601), (275, 438, 6
 
 STAMINA_MAX = 289   # 體力上限（畫面上 xxx/289 的 289）
 MODE = "tower"      # tower＝霸者之塔、training＝訓練冒險（由命令列決定）
-COSTS = {"tower": 35, "training": 6}   # 每場消耗的體力（用來判斷夠不夠打下一場）
+COSTS = {"tower": 35, "training": 6, "bonus": 1}   # 每場消耗的體力（用來判斷夠不夠打下一場）
 
 
 def stamina(img):
@@ -123,6 +123,9 @@ def collect_coins(img):
 
 def choose_floor(img):
     """下一個還沒過的樓層 = 最上面一個「過關！」標記的上一層；沒有過關標記時才找 NEW。"""
+    if MODE == "bonus":           # 獎勵關卡固定在群組展開後的第一列，只有標 NEW 才能打
+        rows = [p for p, _ in find_all(img, "badge_new", 0.8) if 480 < p[1] < 580]
+        return (380, rows[0][1] + 70) if rows else None
     cleared = [p for p, _ in find_all(img, "badge_cleared", 0.8) if p[1] > 520]
     if cleared:
         y = min(p[1] for p in cleared) - 99
@@ -223,6 +226,8 @@ def main(max_runs=99):
     no_shooter_since = None
     blind_shot = False
     entering_at = 0           # 按下出擊的時間：進關動畫期間不認得的畫面只等，不點
+    solo_at = 0               # 上次點「單人」的時間
+    scrolls = 0               # 找獎勵關卡時往下捲了幾次
     reshoots = 0              # 同一格連續重射幾次
     is_unknown = False
     in_battle = True   # 啟動時一律當作「可能剛打完」：結算畫面會被點過去，選單畫面本來就認得
@@ -241,6 +246,9 @@ def main(max_runs=99):
         # 對話框出現時背景會變暗，隊伍欄「輪到誰」就認不出來；
         # 反過來說，認得出輪到誰 ＝ 沒有對話框，可以省掉每輪約 0.3 秒的對話框比對
         no_dialog_possible = bot.active_slot(img) is not None
+
+        if battle_view:
+            bot.TRACK.observe(bot.locate_by_order(img))      # 持續記住彈珠停的位置，被敵人蓋住時用
 
         if not battle_view and find(img[560:800], "dlg_maint", 0.85):
             log("遊戲維護中，停止。維護結束後再重新啟動。")
@@ -310,7 +318,7 @@ def main(max_runs=99):
                 reshoots = 0
             # 換人了：畫面上已經有這一格的標記就代表可以出手，立刻判斷；
             # 沒有標記（可能還在換人動畫）才再截一張確認
-            if bot.shooter_pos(img, slot) is None:
+            if bot.shooter_pos(img, slot) is None and not bot.TRACK.get(slot + 1, bot.SHOT_AT):
                 time.sleep(0.15)
                 img = adbctl.screenshot()
                 if bot.active_slot(img) != slot:
@@ -321,6 +329,8 @@ def main(max_runs=99):
             shooter, target, direction, balls = bot.plan(img, slot)
             bot.save_debug(img, turn, slot, shooter, target, balls)
             log(f"  第 {slot + 1} 格（{bot.SHOOTER_TYPE}）：{bot.LAST_AIM}，敵人 {len(bot.ENEMIES)} 隻")
+            for k, (p, how) in bot.HIDDEN.items():
+                log(f"    第 {k} 顆的標記被擋住，用「{how}」找到 {tuple(int(v) for v in p)}")
             if direction is None:
                 # 找不到射手（多半是開場標記還沒畫出來）：先不射，下一張再判斷
                 # 關卡開頭的說明視窗（攻略關卡的關鍵…）擋住盤面：按 OK 關掉
@@ -347,8 +357,9 @@ def main(max_runs=99):
             else:
                 blind_shot = False
             no_shooter_since = None
-            shot_pos = bot.shooter_pos(img, slot)
-            if bot.shoot(direction, tag=f"{runs:02d}_{turn:03d}", slot=slot):
+            shot_pos = bot.shooter_pos(img, slot) or (tuple(shooter[:2]) if shooter else None)
+            if bot.shoot(direction, tag=f"{runs:02d}_{turn:03d}", slot=slot,
+                         before=img, pos=shooter[:2] if shooter else None):
                 log(f"  第 {slot + 1} 格是集氣型，按到集氣條滿才放開")
             shot_at = time.time()            # 放開之後才開始算（集氣時按住的時間不算）
             last_slot = slot
@@ -436,6 +447,7 @@ def main(max_runs=99):
                 log(f"已打 {runs} 場，達到上限，停止。")
                 return
             runs += 1
+            bot.TRACK.reset()
             log(f"第 {runs} 場：出擊")
             first_turn, in_battle, turn = True, False, 0
             entering_at, reshoots = now, 0
@@ -455,6 +467,9 @@ def main(max_runs=99):
                 continue
 
         if find(img, "btn_detail"):
+            if time.time() - solo_at < 6:        # 剛點過「單人」，畫面還沒換完：再點會點到幫手畫面的搜尋框
+                time.sleep(0.3)
+                continue
             st = stamina(img)
             if st < COSTS[MODE]:
                 time.sleep(1.0)              # 可能截到轉場中的畫面，再看一次確認
@@ -481,6 +496,7 @@ def main(max_runs=99):
                     log("  單人")
                     time.sleep(0.4)                  # 等彈出動畫停下來
                     tap_wait(adbctl.screenshot(), 245, 850)   # 單人
+                    solo_at = time.time()
                     ok = True
                     break
                 if find(after, "hdr_helper", 0.85) or find(after, "btn_sortie"):
@@ -499,6 +515,22 @@ def main(max_runs=99):
             continue
 
         # ---- 訓練冒險：關卡群組還沒展開（沒有「詳情」）→ 點最下面那個 NEW 的群組 ----
+        if MODE == "bonus" and find(img, "hdr_training", 0.85):
+            groups = [p for p, _ in find_all(img, "badge_bonus", 0.85) if 320 < p[1] < 1330]
+            if groups:
+                y = max(p[1] for p in groups)
+                scrolls = 0
+                log(f"展開有獎勵關卡的群組 (380, {y + 80})")
+                tap_wait(img, 380, y + 80)
+                time.sleep(0.8)
+                continue
+            if scrolls >= 12:
+                log(f"往下找了 {scrolls} 次都沒有「獎勵關卡出現中」，停止。截圖：{snapshot('nobonus')}")
+                return
+            scrolls += 1
+            adbctl.adb("shell", "input swipe 450 1250 450 650 600")
+            time.sleep(1.2)
+            continue
         if MODE == "training" and find(img, "hdr_training", 0.85):
             news = [p for p, _ in find_all(img, "badge_new", 0.8) if p[1] > 300]
             if not news:
@@ -510,7 +542,7 @@ def main(max_runs=99):
             time.sleep(0.8)                  # 等展開動畫停下來再選關，避免點到還在移動的列表
             continue
 
-        p = find(img, "btn_training", 0.8) if MODE == "training" else None
+        p = find(img, "btn_training", 0.8) if MODE in ("training", "bonus") else None
         if p:
             state("冒險選單 → 訓練冒險")
             tap_wait(img, *p)
@@ -528,6 +560,9 @@ def main(max_runs=99):
 
         p = find(img, "btn_adventure", 0.7)
         if p:
+            if runs >= max_runs:
+                log(f"已打 {runs} 場，達到上限，停止。")
+                return
             state("首頁 → 冒險")
             reward_at = 0                    # 回到選單了，之後不認得的畫面不再亂點
             in_battle = False
@@ -561,6 +596,7 @@ def main(max_runs=99):
 
 
 MODES = {
+    "bonus": "獎勵關卡：冒險 → 訓練冒險 → 往下找「獎勵關卡出現中」的群組 → 第一列 NEW → 單人 → 自己的幫手 → 出擊",
     "tower": "霸者之塔：冒險 → 霸者之塔 → 霸者之塔‧序 → 最上面沒過的樓層 → 單人 → 自己的幫手 → 一次編組前三名 → 出擊",
     "training": "訓練冒險：冒險 → 訓練冒險 → 最下面 NEW 的關卡 → 單人 → 自己的幫手 → 用目前的隊伍出擊（不做一次編組）",
 }
