@@ -15,7 +15,7 @@ import numpy as np
 
 import adbctl
 import bot
-from stages import mikai_9, mikai_10
+from stages import mikai_9, mikai_10, ruins
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOTS = os.path.join(HERE, "log")
@@ -28,9 +28,9 @@ def T(name):
 TPL = {n: T(n) for n in [
     "ok_clear", "ok_reward", "btn_adventure", "btn_tower", "btn_tower_jo",
     "btn_detail", "badge_new", "btn_solo", "hdr_helper", "btn_sortie", "connecting", "loading", "loading2",
-    "dlg_miracle", "dlg_giveup", "dlg_helperteam",
+    "dlg_miracle", "dlg_giveup", "dlg_helperteam", "dlg_retry",
     "btn_bulk", "hdr_bulk", "hdr_owned", "btn_decide", "badge_cleared", "dlg_dup_helper",
-    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "btn_back", "badge_bonus", "btn_mikai", "hdr_cleared_mons", "hdr_mikai", "hdr_tower",
+    "btn_ruins", "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "btn_back", "badge_bonus", "btn_mikai", "hdr_cleared_mons", "hdr_ruins", "hdr_mikai", "hdr_tower",
 ]}
 
 # 開場隊形：四顆彈珠的位置（BATTLE 1 第一回合）
@@ -90,7 +90,7 @@ MODE = "tower"      # tower＝霸者之塔、training＝訓練冒險（由命令
 # 每個系列自己的進場流程。新增系列＝加一份完整設定，不可以沿用別的系列（缺項目會直接報錯）。
 #   path   : 冒險選單之後要怎麼走到關卡清單
 #   title  : 關卡清單左上角的標題；選關前一定核對，標題不對就返回，不會打到別的系列
-#   helper : own＝自己的好友幫手（藍色那格）、cleared_top＝「大家的過關怪物」最上面那一個
+#   helper : own＝自己的好友幫手（藍色那格）、cleared_top＝「大家的過關怪物」最上面那一個、fixed＝遊戲指定隊伍不用選
 #   bulk   : 要不要一次編組（持有的編號前三名）
 #   lose   : retry＝放棄後重打同一關、stop＝放棄後停止
 #   cost   : 每場體力
@@ -99,6 +99,7 @@ FLOWS = {
     "mikai":    dict(path="mikai",    title="hdr_mikai",    helper="cleared_top", bulk=True,  lose="stop",  cost=30),
     "training": dict(path="training", title="hdr_training", helper="own",         bulk=False, lose="retry", cost=6),
     "bonus":    dict(path="training", title="hdr_training", helper="own",         bulk=False, lose="retry", cost=1),
+    "ruins":    dict(path="ruins",    title="hdr_ruins",    helper="fixed",       bulk=False, lose="stop",  cost=0),    # 歷戰遺址：指定隊伍，不選幫手不編組
 }
 
 
@@ -335,7 +336,7 @@ def main(max_runs=99, keep_team=False):
         lost_dialog = False
         if no_dialog_possible and (not shot_at or (now - shot_at > 3 and now - lose_check_at > 1)):
             lose_check_at = now
-            lost_dialog = any(find(img, d, 0.85) for d in ("dlg_miracle", "dlg_giveup", "dlg_helperteam"))
+            lost_dialog = any(find(img, d, 0.85) for d in ("dlg_miracle", "dlg_giveup", "dlg_helperteam", "dlg_retry"))
             if lost_dialog:
                 no_dialog_possible = False
 
@@ -384,6 +385,11 @@ def main(max_runs=99, keep_team=False):
         if no_dialog_possible is False and find(img, "dlg_miracle", 0.85):
             log(f"HP 歸零：奇蹟罐 → 否。截圖：{snapshot('lose')}")
             tap_wait(img, 618, 995)
+            continue
+        if no_dialog_possible is False and find(img, "dlg_retry", 0.85):     # 歷戰遺址輸了會問要不要馬上再打：按否，回選單重新選
+            log(f"輸了，再次挑戰？→ 否。截圖：{snapshot('lose')}")
+            gave_up = True
+            tap_wait(img, 618, 950)
             continue
         if no_dialog_possible is False and find(img, "dlg_giveup", 0.85):
             log("確定放棄 → 是")
@@ -460,6 +466,16 @@ def main(max_runs=99, keep_team=False):
             seen_at = now                    # 看到輪到這一格的時間
             shooter, target, direction, balls = bot.plan(img, slot)
             bot.save_debug(img, turn, slot, shooter, target, balls)
+            if MODE == "ruins":                                # 歷戰遺址：時機對就開 SS，改瞄準王
+                why = ruins.want_ss(img, slot)
+                if why and shooter:
+                    d, how = ruins.ss_aim(img, shooter, [p for p in bot.locate_by_order(img).values()
+                                                         if not bot._near(p, shooter, 40)], bot.SHOOTER_TYPE == "貫通")
+                    if d:
+                        on = ruins.open_ss(slot)
+                        log(f"  ★ 第 {slot + 1} 格 SS（{why}）：{'已開' if on else '沒看到 GO!，當一般射擊'}，{how}，第 {ruins.STATE['battle']} 小關")
+                        if on:
+                            direction = d
             log(f"  第 {slot + 1} 格（{bot.SHOOTER_TYPE}）：{bot.LAST_AIM}，敵人 {len(bot.ENEMIES)} 隻")
             for k, (p, how) in bot.HIDDEN.items():
                 log(f"    第 {k} 顆的標記被擋住，用「{how}」找到 {tuple(int(v) for v in p)}")
@@ -611,6 +627,9 @@ def main(max_runs=99, keep_team=False):
             bot.TRACK.reset()
             bot.new_battle()
             set_stage(img)
+            ruins.reset()
+            if MODE == "ruins":
+                bot.STAGE_AIM = ruins.aim
             snapshot("sortie")               # 記下這場用的隊伍
             adbctl.warm_touch()              # 先接通觸控，第一發不用再等
             hud_first = ready_at = intro_tap_at = 0
@@ -820,6 +839,7 @@ def main(max_runs=99, keep_team=False):
 
 
 MODES = {
+    "ruins": "歷戰遺址：目前只支援從「選擇隊伍」畫面開始（指定隊伍，直接出擊；輸了就停）",
     "mikai": "未開之大地：冒險 → 未開之大地 → 最上面沒過的據點 → 單人 → 大家的過關怪物最上面那一個 → 一次編組前三名 → 出擊（輸了就停）",
     "bonus": "獎勵關卡：冒險 → 訓練冒險 → 往下找「獎勵關卡出現中」的群組 → 第一列 NEW → 單人 → 自己的幫手 → 出擊",
     "tower": "霸者之塔：冒險 → 霸者之塔 → 霸者之塔‧序 → 最上面沒過的樓層 → 單人 → 自己的幫手 → 一次編組前三名 → 出擊",

@@ -87,7 +87,8 @@
     "type": "反射",
     "full_at": 0.417,
     "full_miss": 0,
-    "charge": true
+    "charge": true,
+    "full_ok": 0.417
   },
   "c13": {
     "name": "未命名13",
@@ -95,7 +96,8 @@
     "type": "反射",
     "charge": true,
     "full_at": 0.43,
-    "full_miss": 0
+    "full_miss": 0,
+    "full_ok": 0.43
   },
   "c14": {
     "name": "未命名14",
@@ -103,7 +105,8 @@
     "type": "貫通",
     "charge": true,
     "full_at": 0.43,
-    "full_miss": 1
+    "full_miss": 0,
+    "full_ok": 0.43
   },
   "c15": {
     "name": "未命名15",
@@ -112,5 +115,106 @@
     "full_at": 0.393,
     "full_miss": 0,
     "charge": true
+  },
+  "c16": {
+    "name": "未命名16",
+    "portrait": "chars/c16_portrait.png",
+    "type": "反射",
+    "full_at": 0.368,
+    "full_miss": 2,
+    "charge": true
+  },
+  "c17": {
+    "name": "未命名17",
+    "portrait": "chars/c17_portrait.png",
+    "type": "反射",
+    "charge": false
+  },
+  "c18": {
+    "name": "未命名18",
+    "portrait": "chars/c18_portrait.png",
+    "type": "貫通",
+    "charge": true,
+    "full_at": 0.38,
+    "full_miss": 0
+  },
+  "c19": {
+    "name": "未命名19",
+    "portrait": "chars/c19_portrait.png",
+    "type": "反射",
+    "charge": false
+  },
+  "c20": {
+    "name": "未命名20",
+    "portrait": "chars/c20_portrait.png",
+    "type": "貫通",
+    "charge": false
+  },
+  "c21": {
+    "name": "未命名21",
+    "portrait": "chars/c21_portrait.png",
+    "type": "反射",
+    "charge": true,
+    "full_at": 0.455,
+    "full_miss": 0,
+    "full_ok": 0.455
+  },
+  "c22": {
+    "name": "未命名22",
+    "portrait": "chars/c22_portrait.png",
+    "type": "反射",
+    "charge": false
+  },
+  "c23": {
+    "name": "未命名23",
+    "portrait": "chars/c23_portrait.png",
+    "type": "反射",
+    "charge": true,
+    "full_at": 0.445,
+    "full_miss": 0
+  },
+  "c24": {
+    "name": "未命名24",
+    "portrait": "chars/c24_portrait.png",
+    "type": "反射",
+    "charge": true,
+    "full_at": 1.006,
+    "full_miss": 0
+  },
+  "c25": {
+    "name": "未命名25",
+    "portrait": "chars/c25_portrait.png",
+    "type": "反射",
+    "charge": true,
+    "full_at": 0.5,
+    "full_miss": 0
+  },
+  "c26": {
+    "name": "未命名26",
+    "portrait": "chars/c26_portrait.png",
+    "type": "反射",
+    "full_at": 0.468,
+    "full_miss": 1,
+    "charge": true
+  },
+  "c27": {
+    "name": "未命名27",
+    "portrait": "chars/c27_portrait.png",
+    "type": "貫通",
+    "charge": false
+  },
+  "c28": {
+    "name": "未命名28",
+    "portrait": "chars/c28_portrait.png",
+    "type": "貫通",
+    "charge": true,
+    "full_at": 0.474,
+    "full_miss": 2
+  },
+  "c29": {
+    "name": "未命名29",
+    "portrait": "chars/c29_portrait.png",
+    "type": "反射",
+    "charge_miss": 1
   }
 }

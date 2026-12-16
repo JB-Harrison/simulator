@@ -582,6 +582,9 @@ def gauge_fill(img):
 NOT_CHARGE = {}            # 每一格連續幾次沒出現集氣條；2 次以上才當作不是集氣型（換隊伍要清掉）
 # 集氣曲線（2026-12-15 的 44 次紀錄）：比例 = (經過時間 / CHARGE_T) ** CHARGE_P，越後面漲越快
 CHARGE_T, CHARGE_P = 0.50, 3.3
+EARLY = 0.015              # 寧可早一點：太早還有約九成力道，太晚直接歸零（81 次太晚，遠多於太早）
+LAG_LIMIT = 0.7            # 放開後超過這麼久才讀到兩張畫面：卡頓
+GAUGE_LATE = 0.25          # 放開後停在這以下才是太晚歸零；0.25～0.9 是太早（早 0.1 秒放就只有約 50%）
 RELEASE_LEAD = -0.04       # 滿格會停約 0.1 秒才歸零，瞄準中間（負數＝滿格之後；常常太晚就調大，不滿就調小）
 
 
@@ -735,10 +738,16 @@ def adjust_charge(slot, f):
         return
     if f >= GAUGE_FULL:
         ch["full_miss"] = 0
+        ch["full_ok"] = ch["full_at"]                  # 記住成功過的時間
     else:
         ch["full_miss"] = ch.get("full_miss", 0) + 1
-        ch["full_at"] = round(ch["full_at"] + (-0.04 if f < 0.6 else min(0.07, 0.5 * (1 - f ** (1 / CHARGE_P)) + 0.03)), 3)
-        if ch["full_miss"] >= 3:
+        ch["full_at"] = round(ch["full_at"] + (-0.04 if f < GAUGE_LATE else min(0.07, 0.5 * (1 - f ** (1 / CHARGE_P)) + 0.03)), 3)
+        ok = ch.get("full_ok")
+        if ok is not None:                             # 成功過的角色：只在附近微調，不會越學越歪
+            ch["full_at"] = round(min(ok + 0.05, max(ok - 0.05, ch["full_at"])), 3)
+            if ch["full_miss"] >= 3:
+                ch.update(full_at=ok, full_miss=0)
+        elif ch["full_miss"] >= 3:
             ch.pop("full_at"); ch.pop("full_miss")
     save_chars()
 
@@ -772,7 +781,7 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
     timed = full_at is not None and not looked         # 看過箭頭就錯過第一輪了，改成看畫面量
     learning = slot is not None and not timed          # 還沒量過這個角色：多看幾輪
     if timed:
-        time.sleep(max(0.0, t0 + full_at - TOUCH_LAT - time.time()))
+        time.sleep(max(0.0, t0 + full_at - EARLY - TOUCH_LAT - time.time()))
         adbctl.touch_up()
         up_at = time.time()
         charging, reason = True, f"照這個角色的時間放開（{time.time() - t0 + TOUCH_LAT:.2f} 秒）"
@@ -860,9 +869,13 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
         print(f"    集氣：{reason}，按了 {time.time() - t0:.2f} 秒，過程 {samples}，放開後 {after}", flush=True)
         end = next((f for _, f in reversed(after) if f is not None), None)        # 放開後集氣條會停住，最後的值就是實際集到的
         result = "看不清楚" if end is None else "成功 100%" if end >= GAUGE_FULL else \
-            "太晚（已歸零重來）" if end < 0.6 else f"太早（{end:.0%}）"
+            "太晚（已歸零重來）" if end < GAUGE_LATE else f"太早（{end:.0%}）"
         print(f"    集氣結果：{result}", flush=True)
-        if slot is not None:
+        # 正常時放開後 0.35～0.65 秒就讀到兩張；更久代表電腦或模擬器卡頓，這次的誤差不能拿來學
+        lag = len(after) < 2 or t0 + after[-1][0] - up_at > LAG_LIMIT
+        if lag:
+            print("    電腦或模擬器卡頓，這次不調整集氣時間", flush=True)
+        elif slot is not None:
             adjust_charge(slot, end)
     return charging
 
