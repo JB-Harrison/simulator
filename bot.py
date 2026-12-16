@@ -27,7 +27,7 @@ def char_type(name):
     """角色類型：「貫通」會穿過敵人，「反射」撞到敵人會彈開；不知道的當作反射（比較保守）。"""
     return CHARS.get(name, {}).get("type", "?") if name else "?"
 SLOT_X0 = (20, 190, 358, 530)                  # 每格頭像的左邊界
-PARTY = ["c1", "c1", "c2", "c3"]               # 會被 detect_party 每回合更新
+PARTY = [None] * 4                             # 這場每一格的角色代號；認不出來就是 None，絕不沿用別隊的
 SLOT_X = (100, 270, 440, 610)                  # 每格頭像的中心 x
 RAISED_Y = 1242                                # 輪到的頭像會凸出到這一列
 BOARD = (60, 1175)                             # 盤面 y 範圍
@@ -256,14 +256,60 @@ def set_slot_types(types):
     json.dump(types, open(_TYPES_FILE, "w", encoding="utf-8"), ensure_ascii=False)
 
 
+SLOT_DATA = [{}, {}, {}, {}]   # 還沒登記的角色，這一場先把學到的（要不要集氣、滿格時間）記在格子上
+PENDING = {}                   # 認不出來的頭像，連續兩回合都一樣才登記
+
+
+def new_battle():
+    """換一場：隊伍重新認，上一隊的資料不能帶過來。"""
+    PARTY[:] = [None] * 4
+    for d in SLOT_DATA:
+        d.clear()
+    PENDING.clear()
+
+
+def who(slot):
+    """這一格角色的資料：登記過就是角色庫那一筆，還沒登記就用這一場的暫存。"""
+    return CHARS.get(PARTY[slot]) or SLOT_DATA[slot]
+
+
+def update_party(img, slot):
+    """更新每一格是誰。認不出來的頭像連續兩回合都一樣，就自動登記成新角色（名字之後再補）。"""
+    party = detect_party(img)
+    for i, name in enumerate(party):
+        if name:
+            PARTY[i] = name
+            PENDING.pop(i, None)
+            continue
+        if PARTY[i] or i == slot:              # 這場認出來過（只是被特效蓋住），或正凸起來：不登記
+            continue
+        x0 = SLOT_X0[i]
+        roi = img[1270:1425, x0 + 15:x0 + 180]
+        old = PENDING.get(i)
+        if old is None or cv2.matchTemplate(roi, old, cv2.TM_CCOEFF_NORMED).max() < 0.8:
+            PENDING[i] = img[1300:1400, x0 + 60:x0 + 160].copy()
+            continue
+        new = next((k for k, t in PORTRAIT.items()
+                    if cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED).max() >= 0.6), None)   # 同隊有兩隻一樣的
+        if new is None:
+            new = f"c{max(int(k[1:]) for k in CHARS) + 1}"
+            path = f"chars/{new}_portrait.png"
+            cv2.imwrite(os.path.join(HERE, path), old)
+            CHARS[new] = {"name": f"未命名{new[1:]}", "portrait": path, "type": SLOT_TYPES[i], **SLOT_DATA[i]}
+            PORTRAIT[new] = old
+            save_chars()
+            print(f"    登記新角色 {new}（第 {i + 1} 格）", flush=True)
+        PARTY[i] = new
+        PENDING.pop(i, None)
+    return party
+
+
 def plan(img, slot):
     """貫通型會直接穿過敵人，所以敵人擋不住它：不考慮敵人，直接朝隊友打。"""
     global ENEMIES, SHOOTER_TYPE
-    party = detect_party(img)
-    if all(party):
-        PARTY[:] = party
+    party = update_party(img, slot)
     SHOOTER_TYPE = SLOT_TYPES[slot] if SLOT_TYPES[slot] != "?" else \
-        char_type(party[slot] if party[slot] else PARTY[slot])
+        char_type(PARTY[slot])
     ENEMIES = [] if SHOOTER_TYPE == "貫通" else detect_obstacles(img)
     return _plan(img, slot)
 
@@ -347,26 +393,40 @@ def detect_enemies(img):
     return out
 
 
-def detect_digits(img):
-    """敵人身上的攻擊倒數數字（青／紅／黃字、外面一圈黑邊），回傳中心點。"""
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    h, s_, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    dark = (v < 70).astype(np.uint8)
-    out = []
-    for m in ((h >= 86) & (h <= 98) & (s_ > 170) & (v > 170),
-              ((h <= 4) | (h >= 174)) & (s_ > 170) & (v > 110),
-              (h >= 24) & (h <= 32) & (s_ > 150) & (v > 190)):
-        n, lab, st, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8))
-        for i in range(1, n):
-            x, y, w, hh, a = (int(q) for q in st[i])
-            if not (26 <= hh <= 62 and 8 <= w <= 40 and 190 < y < 1120 and a > 0.25 * w * hh):
-                continue
+_digit_cache = [None, []]
+
+
+def digit_parts(img):
+    """盤面上所有像倒數數字的色塊：[(中心, 高, 黑邊比例, 顏色)]。同一張畫面只算一次。"""
+    if _digit_cache[0] is img:
+        return _digit_cache[1]
+    top = 180
+    hsv = cv2.cvtColor(img[top:1130], cv2.COLOR_BGR2HSV)
+    dark = (hsv[..., 2] < 70).astype(np.uint8)
+    kernel, out = np.ones((7, 7), np.uint8), []
+    masks = (("青", cv2.inRange(hsv, (86, 171, 171), (98, 255, 255))),
+             ("紅", cv2.inRange(hsv, (0, 171, 100), (4, 255, 255)) | cv2.inRange(hsv, (174, 171, 100), (180, 255, 255))),
+             ("黃", cv2.inRange(hsv, (24, 151, 191), (32, 255, 255))))
+    for color, m in masks:
+        _, lab, st, _ = cv2.connectedComponentsWithStats(m)
+        x, y, w, h, a = st.T
+        ok = (h >= 14) & (h <= 62) & (w >= 8) & (w <= 40) & (y + top > 190) & (y + top < 1120) & (a > 0.25 * w * h)
+        ok[0] = False
+        for i in np.where(ok)[0]:
+            x, y, w, h = (int(q) for q in st[i][:4])
             ya, xa = max(0, y - 5), max(0, x - 5)
-            comp = (lab[ya:y + hh + 5, xa:x + w + 5] == i).astype(np.uint8)
-            ring = cv2.dilate(comp, np.ones((7, 7), np.uint8)) - comp
-            if dark[ya:y + hh + 5, xa:x + w + 5][ring > 0].mean() > 0.52:
-                out.append((x + w // 2, y + hh // 2))
+            comp = (lab[ya:y + h + 5, xa:x + w + 5] == i).astype(np.uint8)
+            ring = cv2.dilate(comp, kernel) - comp
+            edge = float(dark[ya:y + h + 5, xa:x + w + 5][ring > 0].mean())
+            if edge > 0.3:
+                out.append(((x + w // 2, y + h // 2 + top), h, edge, color))
+    _digit_cache[:] = [img, out]
     return out
+
+
+def detect_digits(img, edge=0.52, min_h=26):
+    """敵人身上的攻擊倒數數字（青／紅／黃字、外面一圈黑邊），回傳中心點。"""
+    return [c for c, h, e, _ in digit_parts(img) if h >= min_h and e > edge]
 
 
 BOSS_TPL = cv2.imread(os.path.join(HERE, "tpl", "boss_text.png"))
@@ -605,6 +665,8 @@ def learn_type(slot, before, pos, direction):
         if t:
             break
     cv2.imwrite(os.path.join(LOG, f"arrow_{name}_{t or 'unknown'}.png"), img)
+    if t:
+        SLOT_TYPES[slot] = t
     if t and name in CHARS:
         CHARS[name]["type"] = t
         json.dump(CHARS, open(os.path.join(HERE, "chars", "characters.json"), "w", encoding="utf-8"),
@@ -619,23 +681,63 @@ def save_chars():
 
 def known_not_charge(slot):
     """這一格確定不用集氣（拖完就能放）：先看角色庫，認不出角色才看這場的紀錄。"""
-    ch = CHARS.get(PARTY[slot]) if slot is not None else None
-    if ch is not None and "charge" in ch:
-        return not ch["charge"]
+    if slot is None:
+        return False
+    if "charge" in who(slot):
+        return not who(slot)["charge"]
     return NOT_CHARGE.get(slot, 0) >= 2
+
+
+def known_charge(slot):
+    """這一格確定要集氣（角色庫記過）。"""
+    return slot is not None and bool(who(slot).get("charge"))
 
 
 def remember_charge(slot, charging):
     """把「要不要集氣」記在角色身上，換隊伍也不用重新試。看過一次集氣條就確定要；連續 3 次沒有才算不用。"""
-    ch = CHARS.get(PARTY[slot])
-    if ch is None or ch.get("charge"):
+    ch = who(slot)
+    if ch.get("charge"):
         return
     ch["charge_miss"] = 0 if charging else ch.get("charge_miss", 0) + 1
     if charging or ch["charge_miss"] >= 3:
         ch["charge"] = bool(charging)
         ch.pop("charge_miss")
         save_chars()
-        print(f"    記住：{ch['name']} {'要集氣' if charging else '不用集氣'}", flush=True)
+        print(f"    記住：{ch.get('name', f'第 {slot + 1} 格')} {'要集氣' if charging else '不用集氣'}", flush=True)
+
+
+def fit_gauge(samples):
+    """samples: [(拖好之後幾秒, 比例)]，橫跨好幾輪。每個角色的節奏不同：找出最符合的
+    起點 s、上升時間 T、滿格停留 H（一輪 = T+H）。回傳 (第一次滿格停留的中間點, 一輪幾秒, 誤差)。"""
+    t = np.array([a for a, _ in samples]); f = np.array([b for _, b in samples])
+    best = (9.0, None)
+    for s in np.arange(-0.16, 0.30, 0.02):
+        for T in np.arange(0.24, 0.80, 0.02):
+            for H in (0.06, 0.10, 0.14, 0.18):
+                u = np.mod(t[:, None] - s - np.array([0.0, 0.03, 0.06])[None], T + H)   # 畫面可能晚到一點
+                e = np.abs(np.minimum(1, (u / T) ** CHARGE_P) - f[:, None]).min(axis=1)
+                err = np.minimum(e, 0.5).mean()
+                if err < best[0]:
+                    best = (err, (s + T + H / 2, T + H))
+    return best[1][0] + 0.02, best[1][1], best[0]       # +0.02：實測滿格停留約 0.36~0.50 秒，量出來的偏早一點
+
+
+LEARN_TIME = 2.0        # 第一次遇到的集氣角色：先看這麼久（約 3 輪），量出自己的節奏再放
+
+
+def adjust_charge(slot, f):
+    """依照實際集到的比例修正這個角色的放開時間；連續 3 次沒中就重新量。"""
+    ch = who(slot)
+    if "full_at" not in ch or f is None:
+        return
+    if f >= GAUGE_FULL:
+        ch["full_miss"] = 0
+    else:
+        ch["full_miss"] = ch.get("full_miss", 0) + 1
+        ch["full_at"] = round(ch["full_at"] + (-0.04 if f < 0.6 else min(0.07, 0.5 * (1 - f ** (1 / CHARGE_P)) + 0.03)), 3)
+        if ch["full_miss"] >= 3:
+            ch.pop("full_at"); ch.pop("full_miss")
+    save_chars()
 
 
 def shoot(direction, tag="shot", slot=None, before=None, pos=None):
@@ -648,9 +750,10 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
     for k in (0.35, 0.7, 1.0):
         time.sleep(0.025)
         adbctl.touch_move(cx - ux * DRAG * k, cy - uy * DRAG * k)
-    if before is not None and pos is not None and slot is not None and SHOOTER_TYPE == "?":
+    t0 = time.time()                            # 集氣從拖好就開始算，看箭頭花的時間也要算進去
+    looked = before is not None and pos is not None and slot is not None and SHOOTER_TYPE == "?"
+    if looked:
         learn_type(slot, before, pos, direction)
-    t0 = time.time()
     if known_not_charge(slot):
         time.sleep(0.03)                             # 這一格已經確認不是集氣型：拖完直接放開
         adbctl.touch_up()
@@ -660,9 +763,18 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
     stream = GaugeStream()
     charging, samples, run, reason, missing = False, [], [], "超時", 0
     after, full_seen, full_last = [], 0, False
+    up_at = None
     late_skips = 0
+    full_at = who(slot).get("full_at") if known_charge(slot) else None
+    timed = full_at is not None and not looked         # 看過箭頭就錯過第一輪了，改成看畫面量
+    learning = slot is not None and not timed          # 還沒量過這個角色：多看幾輪
+    if timed:
+        time.sleep(max(0.0, t0 + full_at - TOUCH_LAT - time.time()))
+        adbctl.touch_up()
+        up_at = time.time()
+        charging, reason = True, f"照這個角色的時間放開（{time.time() - t0 + TOUCH_LAT:.2f} 秒）"
     try:
-        while time.time() - t0 < HOLD_MAX:
+        while not timed and time.time() - t0 < HOLD_MAX:
             t, img = stream.read()
             if img is None:
                 reason = "串流中斷"
@@ -685,6 +797,21 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
             if run and f < run[-1][1] - 0.15:
                 run = []                             # 歸零重來，重新記這一輪
             run.append((t, f))
+            if learning:
+                if time.time() - t0 < LEARN_TIME:
+                    continue
+                learning = False
+                mid, period, err = fit_gauge([(s[0], s[1]) for s in samples])
+                if err < 0.12:
+                    who(slot).update(full_at=round(mid, 3), full_miss=0)
+                    go = t0 + mid - TOUCH_LAT
+                    while go < time.time() + 0.02:
+                        go += period
+                    time.sleep(go - time.time())
+                    reason = f"量到這個角色 {mid:.2f} 秒滿格、一輪 {period:.2f} 秒（誤差 {err:.2f}）"
+                    break
+                print(f"    集氣節奏量不準（誤差 {err:.2f}），改用看畫面預測", flush=True)
+                continue
             if f >= GAUGE_FULL:
                 # 滿格只停約 0.1 秒就歸零重來（一輪約 0.6 秒）。看到滿格才放通常已經太晚，等下一輪再預測。
                 full_seen += 0 if full_last else 1
@@ -705,29 +832,40 @@ def shoot(direction, tag="shot", slot=None, before=None, pos=None):
                     reason = f"預測滿格（最後看到 {f:.2f}，誤差 {(time.time() + TOUCH_LAT - t_full) * 1000:+.0f} 毫秒）"
                     break
     finally:
-        adbctl.touch_up()
+        if not timed:
+            adbctl.touch_up()
+            up_at = time.time()
         if charging:                                 # 放開後集氣條會停在最後的位置：再看幾張，確認實際集到多少
-            for k in range(3):
+            # 等放開那段時間沒有讀，管線裡會積著舊畫面：丟掉，只採用放開 0.2 秒之後才收到的
+            for k in range(25):
                 t, img = stream.read()
                 if img is None:
+                    break
+                if time.time() - up_at < 0.2 + FRAME_AGE:
+                    continue
+                if len(after) >= 2:
                     break
                 after.append((round(t - t0, 2), round(gauge_fill(img), 2) if gauge_present(img) else None))
         stream.close()
         adbctl.resume_stream()
     SHOT_AT = time.time()
     if slot is not None:
-        NOT_CHARGE[slot] = 0 if charging else NOT_CHARGE.get(slot, 0) + 1
-        remember_charge(slot, charging)
+        if not timed:
+            NOT_CHARGE[slot] = 0 if charging else NOT_CHARGE.get(slot, 0) + 1
+            remember_charge(slot, charging)
     if charging:
         print(f"    集氣：{reason}，按了 {time.time() - t0:.2f} 秒，過程 {samples}，放開後 {after}", flush=True)
-        end = after[-1][1] if after else None        # 放開後集氣條會停住，最後的值就是實際集到的
+        end = next((f for _, f in reversed(after) if f is not None), None)        # 放開後集氣條會停住，最後的值就是實際集到的
         result = "看不清楚" if end is None else "成功 100%" if end >= GAUGE_FULL else \
             "太晚（已歸零重來）" if end < 0.6 else f"太早（{end:.0%}）"
         print(f"    集氣結果：{result}", flush=True)
+        if slot is not None:
+            adjust_charge(slot, end)
     return charging
 
 
 def save_debug(img, n, slot, shooter, target, balls):
+    threading.Thread(target=cv2.imwrite, args=(os.path.join(LOG, f"raw{n:03d}.png"), img.copy())).start()   # 沒有標註的原圖
     dbg = img.copy()
     for name, bs in balls.items():
         for x, y, s in bs:

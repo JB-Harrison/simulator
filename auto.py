@@ -29,7 +29,7 @@ TPL = {n: T(n) for n in [
     "btn_detail", "badge_new", "btn_solo", "hdr_helper", "btn_sortie", "connecting", "loading", "loading2",
     "dlg_miracle", "dlg_giveup", "dlg_helperteam",
     "btn_bulk", "hdr_bulk", "hdr_owned", "btn_decide", "badge_cleared", "dlg_dup_helper",
-    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "btn_back", "badge_bonus",
+    "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "btn_back", "badge_bonus", "btn_mikai", "hdr_cleared_mons", "hdr_mikai", "hdr_tower",
 ]}
 
 # 開場隊形：四顆彈珠的位置（BATTLE 1 第一回合）
@@ -86,7 +86,33 @@ BULK_VARIANTS = [(112, 275, 438), (112, 275, 601), (112, 438, 601), (275, 438, 6
 
 STAMINA_MAX = 289   # 體力上限（畫面上 xxx/289 的 289）
 MODE = "tower"      # tower＝霸者之塔、training＝訓練冒險（由命令列決定）
-COSTS = {"tower": 35, "training": 6, "bonus": 1}   # 每場消耗的體力（用來判斷夠不夠打下一場）
+# 每個系列自己的進場流程。新增系列＝加一份完整設定，不可以沿用別的系列（缺項目會直接報錯）。
+#   path   : 冒險選單之後要怎麼走到關卡清單
+#   title  : 關卡清單左上角的標題；選關前一定核對，標題不對就返回，不會打到別的系列
+#   helper : own＝自己的好友幫手（藍色那格）、cleared_top＝「大家的過關怪物」最上面那一個
+#   bulk   : 要不要一次編組（持有的編號前三名）
+#   lose   : retry＝放棄後重打同一關、stop＝放棄後停止
+#   cost   : 每場體力
+FLOWS = {
+    "tower":    dict(path="tower",    title="hdr_tower",    helper="own",         bulk=True,  lose="retry", cost=40),
+    "mikai":    dict(path="mikai",    title="hdr_mikai",    helper="cleared_top", bulk=True,  lose="stop",  cost=30),
+    "training": dict(path="training", title="hdr_training", helper="own",         bulk=False, lose="retry", cost=6),
+    "bonus":    dict(path="training", title="hdr_training", helper="own",         bulk=False, lose="retry", cost=1),
+}
+
+
+def flow(key):
+    return FLOWS[MODE][key]
+
+
+def title_is(img, name):
+    return find(img[190:290, :700], name, 0.85) is not None
+
+
+def wrong_series(img):
+    """目前的關卡清單是不是別的系列（標題是其他流程的、不是自己的）。"""
+    return not title_is(img, flow("title")) and \
+        any(title_is(img, t) for t in {f["title"] for f in FLOWS.values()} - {flow("title")})
 
 
 def stamina(img):
@@ -244,7 +270,7 @@ def snapshot(tag):
 INTRO_TAP = False         # 開場點畫面不會變快（2026-12-16 試過 3.1 對 3.9 秒，差距看不出來）
 
 
-def main(max_runs=99):
+def main(max_runs=99, keep_team=False):
     adbctl.connect()
     adbctl.kill_capture_loops()
     runs = 0
@@ -262,6 +288,10 @@ def main(max_runs=99):
     hud_first = ready_at = intro_tap_at = 0    # 開場計時
     no_enemy_since, ball_moved = None, False
     adv_at, backs = 0, 0      # 上次點「冒險」的時間、連續按返回幾次
+    wrong_title_since = None  # 清單標題不是這個系列，從什麼時候開始
+    wrong_backs = 0           # 在別的系列清單按返回幾次
+    helper_scrolls = 0        # 幫手畫面往下捲了幾次
+    lose_check_at = 0         # 上次確認「輸了」視窗的時間
     slow_check_at = 0         # 上次比對彈窗的時間（戰鬥中）
     solo_at = 0               # 上次點「單人」的時間
     scrolls = 0               # 找獎勵關卡時往下捲了幾次
@@ -270,7 +300,9 @@ def main(max_runs=99):
     in_battle = True   # 啟動時一律當作「可能剛打完」：結算畫面會被點過去，選單畫面本來就認得
     hud_idle_since = None
     gave_up = False
-    bulk_done = True          # 從中途接手時不重編；選樓層後才設成 False
+    bulk_done = keep_team or not flow("bulk")   # 從中途接手時不重編；選樓層後才設成 False
+    if keep_team:             # 使用者自己編好隊：第一場照用，類型重新看箭頭
+        bot.set_slot_types(["?"] * 4)
     bulk_tapped_at = None
     bulk_variant = 0
     bulk_start = time.time()
@@ -284,6 +316,14 @@ def main(max_runs=99):
         # 對話框出現時背景會變暗，隊伍欄「輪到誰」就認不出來；
         # 反過來說，認得出輪到誰 ＝ 沒有對話框，可以省掉每輪約 0.3 秒的對話框比對
         no_dialog_possible = bot.active_slot(img) is not None
+        # 例外：輸了的視窗背景有時不夠暗，隊伍欄看起來還像輪到某一格。同一格等超過 3 秒就每秒確認一次，
+        # 認出視窗就照視窗處理，絕不能在視窗上拖曳（會按到奇蹟罐的「是」）
+        lost_dialog = False
+        if no_dialog_possible and (not shot_at or (now - shot_at > 3 and now - lose_check_at > 1)):
+            lose_check_at = now
+            lost_dialog = any(find(img, d, 0.85) for d in ("dlg_miracle", "dlg_giveup", "dlg_helperteam"))
+            if lost_dialog:
+                no_dialog_possible = False
 
         # ---- 開場：已經進到戰鬥、還在等「輪到第 1 格」。只盯這一件事，不比對彈窗，一能射就射 ----
         if entering_at and battle_view:
@@ -302,7 +342,7 @@ def main(max_runs=99):
             bot.TRACK.observe(bot.locate_by_order(img))      # 持續記住彈珠停的位置，被敵人蓋住時用
 
         # ---- 戰鬥中、還沒輪到誰（滾動、換波）：緊盯換人，彈窗和金幣隔 0.8 秒才看一次，免得換人了還在比對 ----
-        if battle_view and not no_dialog_possible and not entering_at and last_slot is not None:
+        if battle_view and not no_dialog_possible and not lost_dialog and not entering_at and last_slot is not None:
             if now - slow_check_at < 0.8:
                 time.sleep(0.01)
                 continue
@@ -328,7 +368,7 @@ def main(max_runs=99):
         # ---- 打輸了：不用奇蹟罐、放棄，然後停止（不重打同一層浪費體力）----
         # 這段一定要在撿金幣之前：彈窗的橘色按鈕不能被當成金幣去點
         if no_dialog_possible is False and find(img, "dlg_miracle", 0.85):
-            log("HP 歸零：奇蹟罐 → 否")
+            log(f"HP 歸零：奇蹟罐 → 否。截圖：{snapshot('lose')}")
             tap_wait(img, 618, 995)
             continue
         if no_dialog_possible is False and find(img, "dlg_giveup", 0.85):
@@ -339,6 +379,9 @@ def main(max_runs=99):
             continue
         if no_dialog_possible is False and find(img, "dlg_helperteam", 0.85):
             tap_wait(img, 450, 1140)
+            if gave_up and flow("lose") == "stop":
+                log(f"第 {runs} 場打輸了，已放棄，停止。")
+                return
             if gave_up:
                 log(f"第 {runs} 場打輸已放棄，回到樓層清單重打同一層（不往回打）。")
                 gave_up = False
@@ -451,6 +494,10 @@ def main(max_runs=99):
             # 過關彈窗
             p = find(img, "ok_clear")
             if p:
+                if runs and turn == 0:           # 一發都還沒射：是開場的說明視窗，不是過關
+                    log("  關掉開場說明視窗")
+                    tap_wait(img, *p)
+                    continue
                 log(f"第 {runs} 場過關")
                 in_battle = True
                 tap_wait(img, *p)
@@ -473,9 +520,13 @@ def main(max_runs=99):
             tap_wait(img, *p)
             continue
 
-        # 從訓練冒險換到霸者之塔：先按左上角返回，離開訓練清單
-        if MODE == "tower" and find(img, "hdr_training", 0.85):
-            state("離開訓練冒險清單（返回）")
+        # 停在別的系列的清單：按左上角返回，絕不在別的系列選關
+        if wrong_series(img):
+            wrong_backs += 1
+            if wrong_backs > 3:
+                log(f"一直停在別的系列的清單，停止。截圖：{snapshot('wrong')}")
+                return
+            log("  這是別的系列的清單，返回")
             in_battle = False
             unknown_since = None
             tap_wait(img, 72, 237)
@@ -544,6 +595,7 @@ def main(max_runs=99):
                 return
             runs += 1
             bot.TRACK.reset()
+            bot.new_battle()
             adbctl.warm_touch()              # 先接通觸控，第一發不用再等
             hud_first = ready_at = intro_tap_at = 0
             log(f"第 {runs} 場：出擊")
@@ -558,6 +610,23 @@ def main(max_runs=99):
             continue
 
         if find(img, "hdr_helper", 0.85):
+            if flow("helper") == "cleared_top":  # 選「大家的過關怪物」最上面那一個
+                h = find(img, "hdr_cleared_mons", 0.8)
+                if h and 480 < h[1] < 1200:
+                    _, h = wait_find("hdr_cleared_mons", 0.8, 3)     # 等捲動停住
+                    if h:
+                        card = (300, h[1] + 205)
+                        log(f"選大家的過關怪物最上面那一個 {card}。截圖：{snapshot('helper')}")
+                        tap_wait(img, *card)
+                        helper_scrolls = 0
+                        continue
+                if helper_scrolls >= 8:
+                    log(f"幫手畫面找不到「大家的過關怪物」，停止。截圖：{snapshot('nohelper')}")
+                    return
+                helper_scrolls += 1
+                adbctl.adb("shell", "input swipe 450 1250 450 850 600")
+                time.sleep(1.0)
+                continue
             card = own_helper_card(img)
             if card:
                 log(f"選自己的好友幫手（藍色那一格）{card}")
@@ -568,12 +637,23 @@ def main(max_runs=99):
             if time.time() - solo_at < 6:        # 剛點過「單人」，畫面還沒換完：再點會點到幫手畫面的搜尋框
                 time.sleep(0.3)
                 continue
+            if not title_is(img, flow("title")):      # 標題不是這個系列：不選關
+                wrong_title_since = wrong_title_since or now
+                if now - wrong_title_since > 6:
+                    log(f"關卡清單的標題不是這個系列，停止。截圖：{snapshot('title')}")
+                    return
+                time.sleep(0.3)
+                continue
+            wrong_title_since, wrong_backs = None, 0
             st = stamina(img)
-            if st < COSTS[MODE]:
+            if st < flow("cost"):
                 time.sleep(1.0)              # 可能截到轉場中的畫面，再看一次確認
                 st = max(st, stamina(adbctl.screenshot()))
-            if st < COSTS[MODE]:
-                log(f"體力約剩 {st:.0f}，不夠打一場（{COSTS[MODE]}），停止。")
+            if st < flow("cost"):
+                log(f"體力約剩 {st:.0f}，不夠打一場（{flow('cost')}），停止。")
+                return
+            if gave_up and flow("lose") == "stop":
+                log(f"第 {runs} 場打輸了，已放棄，停止。")
                 return
             pos = choose_floor(img)
             if pos is None:
@@ -581,7 +661,7 @@ def main(max_runs=99):
                 return
             log(f"選樓層 {pos}")
             in_battle = False                # 已經在選單裡：之後不認得的畫面不能當結算畫面亂點
-            bulk_done = MODE != "tower"     # 只有霸者之塔要一次編組
+            bulk_done = not flow("bulk")
             bulk_variant = 0
             adbctl.tap(*pos)
             # 等「單人/多人」視窗彈出來（彈出動畫中認不出來，所以多等幾張），
@@ -640,18 +720,32 @@ def main(max_runs=99):
             time.sleep(0.8)                  # 等展開動畫停下來再選關，避免點到還在移動的列表
             continue
 
-        p = find(img, "btn_training", 0.8) if MODE in ("training", "bonus") else None
+        p = find(img, "btn_training", 0.8) if flow("path") == "training" else None
         if p:
             state("冒險選單 → 訓練冒險")
             tap_wait(img, *p)
             continue
 
-        p = find(img, "btn_tower_jo") if MODE == "tower" else None
+        # ---- 冒險選單 → 未開之大地（在最下面，看不到就往下捲；用「訓練冒險」圖示確認真的在冒險選單）----
+        if flow("path") == "mikai":
+            p = find(img, "btn_mikai", 0.8)
+            if p and p[1] < 1440:
+                state("冒險選單 → 未開之大地")
+                scrolls = 0
+                tap_wait(img, p[0], p[1] - 70)
+                continue
+            if find(img, "btn_training", 0.8) and scrolls < 4:
+                scrolls += 1
+                adbctl.adb("shell", "input swipe 450 1250 450 650 500")
+                time.sleep(0.8)
+                continue
+
+        p = find(img, "btn_tower_jo") if flow("path") == "tower" else None
         if p:
             tap_wait(img, *p)
             continue
 
-        p = find(img, "btn_tower", 0.75) if MODE == "tower" else None
+        p = find(img, "btn_tower", 0.75) if flow("path") == "tower" else None
         if p:
             tap_wait(img, *p)
             continue
@@ -710,6 +804,7 @@ def main(max_runs=99):
 
 
 MODES = {
+    "mikai": "未開之大地：冒險 → 未開之大地 → 最上面沒過的據點 → 單人 → 大家的過關怪物最上面那一個 → 一次編組前三名 → 出擊（輸了就停）",
     "bonus": "獎勵關卡：冒險 → 訓練冒險 → 往下找「獎勵關卡出現中」的群組 → 第一列 NEW → 單人 → 自己的幫手 → 出擊",
     "tower": "霸者之塔：冒險 → 霸者之塔 → 霸者之塔‧序 → 最上面沒過的樓層 → 單人 → 自己的幫手 → 一次編組前三名 → 出擊",
     "training": "訓練冒險：冒險 → 訓練冒險 → 最下面 NEW 的關卡 → 單人 → 自己的幫手 → 用目前的隊伍出擊（不做一次編組）",
@@ -723,4 +818,6 @@ if __name__ == "__main__":
         sys.exit(f"不認得的模式 {mode}，可用：{', '.join(MODES)}")
     globals()["MODE"] = mode
     print(f"模式：{MODES[mode]}")
-    main(int(args[0]) if args else 99)
+    keep = "keep" in args           # keep＝第一場用畫面上已經編好的隊伍，不重新編組
+    args = [a for a in args if a != "keep"]
+    main(int(args[0]) if args else 99, keep)

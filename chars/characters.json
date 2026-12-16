@@ -11,7 +11,8 @@
     "portrait": "chars/c2_portrait.png",
     "ball": "chars/c2_ball.png",
     "type": "貫通",
-    "charge": true
+    "charge": true,
+    "full_at": 0.455
   },
   "c3": {
     "name": "天使金髮(助戰)",
@@ -53,6 +54,56 @@
     "ball": "chars/c8_ball.png",
     "type": "反射",
     "ball_dy": -8,
+    "charge": true,
+    "full_at": 0.455
+  },
+  "c9": {
+    "name": "未命名9",
+    "portrait": "chars/c9_portrait.png",
+    "type": "反射",
+    "full_at": 0.41,
+    "full_miss": 0,
     "charge": true
+  },
+  "c10": {
+    "name": "未命名10",
+    "portrait": "chars/c10_portrait.png",
+    "type": "反射",
+    "full_at": 0.39,
+    "full_miss": 1,
+    "charge": true
+  },
+  "c11": {
+    "name": "未命名11",
+    "portrait": "chars/c11_portrait.png",
+    "type": "反射",
+    "full_at": 0.37,
+    "full_miss": 0,
+    "charge": true
+  },
+  "c12": {
+    "name": "未命名12",
+    "portrait": "chars/c12_portrait.png",
+    "type": "反射",
+    "full_at": 0.417,
+    "full_miss": 0,
+    "charge": true
+  },
+  "c13": {
+    "name": "未命名13",
+    "portrait": "chars/c13_portrait.png",
+    "type": "反射",
+    "charge": true
+  },
+  "c14": {
+    "name": "未命名14",
+    "portrait": "chars/c14_portrait.png",
+    "type": "?",
+    "charge": true
+  },
+  "c15": {
+    "name": "未命名15",
+    "portrait": "chars/c15_portrait.png",
+    "type": "?"
   }
 }
