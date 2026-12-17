@@ -93,7 +93,38 @@ def locate_by_order(img, th=0.55):
     for i in sorted(out, key=lambda k: out[k][2]):
         if any(j != i and _near(out[i], out[j], 30) for j in out):
             del out[i]
+    _by_look(img, out)
     return out
+
+
+LOOK = {}                # 每一格彈珠的樣子（標記看得清楚時存下來）
+
+
+def _by_look(img, out):
+    """貼著上面的彈珠，標記會被王的血條整個蓋住：用之前存的樣子在最上面那一條找，找到就補進 out。"""
+    for k, (x, y, s) in out.items():
+        if s > 0.8 and 42 <= x < 858 and 260 < y < 1130:
+            LOOK[k] = cv2.resize(img[y - 30:y + 42, x - 42:x + 42], None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    miss = [k for k in (1, 2, 3, 4) if k not in out]
+    if not miss:
+        return
+    board = cv2.resize(img[160:1190], None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    for k in miss:
+        # 自己沒存過樣子（剛開場就被小怪血條蓋住標記），借同一隻角色另一顆的
+        t = LOOK[k] if k in LOOK else next((LOOK[j] for j in LOOK if PARTY[j - 1] and PARTY[j - 1] == PARTY[k - 1]), None)
+        if t is None:
+            continue
+        r = cv2.matchTemplate(board, t, cv2.TM_CCOEFF_NORMED)
+        for q in out.values():                         # 已經找到的那幾顆不算
+            cx, cy = int((q[0] - 42) / 2), int((q[1] - 30 - 160) / 2)
+            r[max(0, cy - 35):max(0, cy + 35), max(0, cx - 35):max(0, cx + 35)] = -1
+        _, v, _, (x, y) = cv2.minMaxLoc(r)
+        if v > (LOOK_TH if y < 40 else LOOK_TH_MID):
+            out[k] = (2 * x + 42, 2 * y + 190, round(float(v), 2))
+
+
+LOOK_TH = 0.55           # 實測：認對 0.82 以上、認錯 0.45
+LOOK_TH_MID = 0.75       # 場地中間：278 次認對 5% 分位 0.86，塗掉那顆時最高只有 0.66
 
 
 def _recall(mask, k, pos, r=12):

@@ -29,13 +29,17 @@ LAST = 8                   # 這個系列的關卡都是 8 個小關，第 8 個
 BOX = (99, 100, 132, 8, -7)
 FIRE_HP = 0.07                 # 碰一次傷害壁掉多少血
 FIRE = 60                      # 球離牆多近就會被傷害壁燒到
-BOSS_TOUCH = 130.0         # 王還沒量過，先當圓形
+BOSS_TOUCH = 130.0         # 沒量過的王先當圓形；量過的寫在各關的 boss_boxes
 TOUCH = 105                # 畫圖工具用的大概大小
 
 
-def contact(rel, big, first=None):
+def contact(rel, big, first=None, boxes=None):
     """rel = 彈珠中心減敵人中心，形狀 (..., 敵人數, 2)。回傳 (離碰撞邊界多遠，負的是碰到；反彈方向)。"""
     box = np.array(BOX, float) if first is None or not PLAY.first_box else np.where(np.asarray(first)[:, None], PLAY.first_box, BOX).T
+    round_ = np.asarray(big)
+    if boxes is not None:                              # 每隻敵人各自的大小；王量過的是方形，沒量過（nan）才當圓形
+        box = np.where(np.isnan(boxes), 100.0, boxes).T
+        round_ = np.isnan(boxes[:, 0])
     w, h, c, ox, oy = box
     x, y = rel[..., 0] - ox, rel[..., 1] - oy
     sx, sy, z, q = np.where(x < 0, -1.0, 1.0), np.where(y < 0, -1.0, 1.0), np.zeros_like(x), 2 ** -0.5
@@ -44,8 +48,8 @@ def contact(rel, big, first=None):
     nrm = np.take_along_axis(np.stack([np.stack([sx, z], -1), np.stack([z, sy], -1), np.stack([sx * q, sy * q], -1)], -2),
                              k[..., None], -2)[..., 0, :]
     dist = np.linalg.norm(rel, axis=-1)
-    v = np.where(big, dist - BOSS_TOUCH, np.take_along_axis(v, k, -1)[..., 0])
-    return v, np.where(np.asarray(big)[..., None], rel / np.maximum(dist, 1e-6)[..., None], nrm)
+    v = np.where(round_, dist - BOSS_TOUCH, np.take_along_axis(v, k, -1)[..., 0])
+    return v, np.where(round_[..., None], rel / np.maximum(dist, 1e-6)[..., None], nrm)
 
 WEAK_TH = 0.55             # 弱點標記的相似度門檻（40 張實測，0.55 以上都正確）
 WEAK = 1.5                 # 打中弱點多加的分數
@@ -88,6 +92,7 @@ class Stage:
     clear_bonus = 0.0              # 一發碰到全部小怪的加分
     first = []                     # 最優先要打倒的小怪樣板（tpl/ruins/ 的檔名）
     first_again = 0.4              # 最優先的小怪每多打一下的分數
+    cross_w = 8.0                  # 停在王的雷射路徑上要扣的分數（血越少扣越多）
     stay_w = 3.0                   # 待在指定區的分數
 
     def __init__(self, lv):
@@ -98,6 +103,18 @@ class Stage:
     first_box = None               # 優先怪的碰撞大小和一般小怪不同時另外設，格式同 BOX
     spread = bot.SPREAD            # 左右各幾度一起平均：越大越挑「偏一點也有效」的路線
     keep_new = 1.0                 # 每碰到一隻新敵人，後面路線的可信度乘幾倍（卡在同一個縫隙裡不打折）
+    jam = 0.0                      # 兩隻敵人的空隙（彈珠中心能動的寬度）小於這個像素：彈珠會卡在原地打到兩隻都倒
+    jam_sure = (0.75, 0.35)        # 預測會卡住時的把握：（彈敵人不到 2 次就進縫, 彈更多次才進縫）。126 發實測
+    jam_wall = ()                  # 這幾個小關，敵人和牆之間的縫也算（影片：第 4 小關把青鬼卡在牆邊）
+    jam_spread = 2                 # 直接進縫距離短，只要左右這幾度內也進得去就算可靠
+    finish = 0.0                   # 王這條血剩不到這個比例，就先把王收掉（過小關會補血）；0 = 不用
+    boss_jam = 0.0                 # 王和牆（或小怪）的空隙小於這個像素就算可以卡王的縫；0 = 不用
+    boss_jam_w = (5.0, 8.0)        # 卡王的縫加分：（一般, 同時打得到弱點再加）
+    pinch_w = 1.0                  # 夾在王的縫裡，每打到王一下多加的分數
+    weak_r = 85                    # 球心離弱點標記多近算打中弱點
+    weak_w = 1.5                   # 打中弱點一次多加的分數
+    jam_last = False               # 只剩一隻小怪、沒有第二隻可以夾時，卡牠和牆之間
+    jam_bonus = 2.0                # 直接進縫的加分：影片每發都這樣打，而且停的位置可以預測
     wedge = 0.0                    # 卡在兩隻敵人之間：剛打完一隻、沒碰牆就打到另一隻，每次加幾分
     kill = 1.0                     # 打倒一隻小怪的加分（hit_dmg 有設才用）：少一隻，之後就少挨一次打
     hit_dmg = None                 # 打小怪一下約掉幾隻的血（實測）；有設就用「有效傷害」算分，不用下數
@@ -115,6 +132,18 @@ class Stage:
     def wall(self, b, g, r):
         """傷害壁的顏色，沒有傷害壁就回傳 None。"""
         return None
+
+    def cross(self, n, main):
+        """王的十字雷射中心 (x, y, 直的半寬, 橫的半寬)；沒有就回傳 None。"""
+        return None
+
+    def boss_boxes(self, n):
+        """這一小關每隻王的碰撞範圍（半寬、半高、削角、中心偏移 x、y），順序同 main；空的就當圓形。"""
+        return ()
+
+    def weak_slots(self, n):
+        """這一小關的王，弱點標記會出現的位置（相對王的中心）。空的就整隻王找。"""
+        return ()
 
     def stay(self, n, slot):
         """這一格要停在哪一區 (左, 上, 右, 下)，不指定就回傳 None。"""
@@ -173,6 +202,8 @@ def want_ss(img, slot):
     n = battle_no(img) or STATE["battle"]
     if n != STATE["battle"]:
         STATE.update(battle=n, shots=0)
+    if bot.LAST_AIM == "找不到射手":                 # 沒射出去，等一下會重看，不能算一發
+        return ""
     STATE["shots"] += 1
     if not ss_ready(img, slot):
         return ""
@@ -226,6 +257,14 @@ def small_hp(img, e):
     return float(np.clip(on.mean(), 0.05, 1))
 
 
+def boss_hp(img):
+    """王這條血還剩多少（上方血條，從左邊算同一個顏色到哪裡為止）。"""
+    row = img[146:153, 96:732].astype(int).mean(0)
+    same = np.abs(row - np.median(row[:12], 0)).max(1) < 70
+    cut = np.where(np.convolve(~same, np.ones(8), "valid") >= 8)[0]
+    return float(cut[0] / len(row)) if len(cut) else 1.0
+
+
 def _star(deg):
     """弱點標記：黃、藍兩個空心三角形反方向轉，畫出某個角度的樣子（綠色頻道）。"""
     t = np.full((76, 76), 80, np.uint8)
@@ -243,6 +282,18 @@ def weak_points(img, main):
     """每隻王的弱點標記位置，沒看到就是 None。"""
     out = []
     g = img[..., 1]
+    slots = PLAY.weak_slots(now(img)[0])
+    if slots and main:                                 # 弱點只會出現在固定幾個位置：只看那幾個位置，選最像的
+        bx, by = main[-1][:2]
+        best = []
+        for sx, sy in slots:
+            px, py = int(max(0, bx + sx - 56)), int(max(60, by + sy - 56))
+            roi = g[py:int(by + sy + 56), px:int(bx + sx + 56)]
+            if min(roi.shape) >= 76:
+                best.append(max((v[1], px + v[3][0] + 38, py + v[3][1] + 38) for v in (cv2.minMaxLoc(cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED)) for t in STAR)))
+        v = max(best, default=(0, 0, 0))
+        INFO["weak_v"] = v[0]
+        return [None] * (len(main) - 1) + [v[1:] if v[0] > 0.4 else None]
     for m in main:
         x0, y0 = max(0, int(m[0]) - 270), max(60, int(m[1]) - 270)
         roi = g[y0:int(m[1]) + 270, x0:int(m[0]) + 270]
@@ -298,9 +349,15 @@ def route(img, me, targets, pierce, ss=False):
     ally = 0.4 if ss else min(PLAY.ally, 0.5 if alone else 1.0)
     keep = 0.97 if PLAY.again > 0.2 or alone else 0.93    # 卡進縫隙後會一直彈，可信度不能太快打折
     once = np.where(big, 0.0, np.where(isrev, 1.0, 0.0) + (0.0 if ss else 0.35))
+    boxes = np.array([PLAY.first_box if r and PLAY.first_box else BOX for r in isrev], float).reshape(-1, 5)
+    made = PLAY.boss_boxes(now(img)[0]) if big.any() else ()
+    for q, e in enumerate(main):                       # main 的順序：先大鬼、王在最後，由後往前對
+        at = enemies.index(e)
+        box = made[q - len(main)] if len(made) >= len(main) - q else None
+        boxes[at] = box if box else np.nan
     weak = [w for w in weak_points(img, main) if w] if main else []
     INFO["weak"], whit, win = weak, np.zeros(len(dirs), int), np.zeros((len(dirs), len(weak)), bool)
-    edge = np.minimum(0.0, contact(pos[0] - c, big, isrev)[0] - 4) if n else None      # 一開始就貼著的，要更靠近才算碰到
+    edge = np.minimum(0.0, contact(pos[0] - c, big, isrev, boxes)[0] - 4) if n else None      # 一開始就貼著的，要更靠近才算碰到
     a = np.array([t[:2] for t in targets], float).reshape(-1, 2)
     if PLAY.ally_by and not ss and len(a):             # 每個隊友是第幾格：看誰離標籤位置最近
         who = {k: np.array(p[:2], float) for k, p in bot.locate_by_order(img).items()}
@@ -311,8 +368,15 @@ def route(img, me, targets, pierce, ss=False):
     eff, kills, score, conf, hits = np.zeros(len(dirs)), np.zeros(len(dirs)), np.zeros(len(dirs)), np.ones(len(dirs)), np.zeros(len(dirs))
     dw, slot = damage_walls(img), bot.active_slot(img) or 0
     cost = PLAY.wall_cost[slot]
+    jams = np.zeros(len(dirs), int)
+    was_jam, jam_at, bumps = jams.copy(), np.full(len(dirs), 99999), np.zeros(len(dirs), int)      # 卡住時已經走了多遠、之前彈過幾次敵人
+    jam_bumps = np.full(len(dirs), 99)
+    direct = np.zeros(len(dirs))                       # 分數裡來自「直接進縫」的部分
+    bjam, bweak = np.zeros(len(dirs), bool), np.zeros(len(dirs), bool)      # 有沒有卡進王的縫、同時打得到弱點
+    pinch = np.zeros(len(dirs), int)                   # 夾在王的縫裡打到王幾下
     reveff, wedge = np.zeros(len(dirs)), np.zeros(len(dirs), int)
     prev = np.full(len(dirs), -1)                      # 上一個碰到的敵人；碰到牆就清掉
+    going, burnw = np.ones(len(dirs)), np.zeros(len(dirs))      # 還沒卡住、繼續跑的機率；用這個機率算的碰火次數
     burn, total = np.zeros(len(dirs), int), np.zeros(len(dirs), int)
     hot = np.zeros((4, len(dirs)), bool)               # 現在正在哪一面火牆的範圍裡
     zone = PLAY.stay(now(img)[0], slot)
@@ -325,14 +389,24 @@ def route(img, me, targets, pierce, ss=False):
         cost = cost * 0.5
     if urgent >= 4 and rev:                            # 這一發沒打倒優先怪就全滅：不用再怕傷害壁
         cost = cost * 0.1
+    bossw = 1.0
+    if PLAY.finish and main and now(img)[0] >= 4 and now(img)[1] > 1:      # 第一發時血條還在長，讀不準
+        INFO["boss_hp"] = left_boss = boss_hp(img)
+        if left_boss < PLAY.finish and not (rev and urgent >= 3.4):
+            bossw = 3.0
+            cost = cost * (0.3 if hp < 0.35 else 0.6)  # 血少時不收掉王，下一回合也會被打死
+            again = np.where(big, again * bossw, again)
     mobw = 0.3 if ss and main and now(img)[0] == LAST else 1.0     # 最終戰的 SS 要打王
     left = np.tile([0.0 if b else small_hp(img, e) for e, b in zip(enemies, big)], (len(dirs), 1)) if dmg and n else None
+    now_n, near_fire = now(img)[0], np.zeros((4, len(dirs)), bool)
     steps = slow = PLAY.reach(slot) // STEP
     quick = None
     where = bot.locate_by_order(img).get(PLAY.speed_ally + 1) if PLAY.speed_ally not in (None, slot) else None
     if where and len(a):
         quick, steps = int(np.hypot(*(a - np.array(where[:2])).T).argmin()), PLAY.fast_reach // STEP
     inzone, tail = np.zeros(len(dirs)), steps // 2
+    laser = PLAY.cross(now(img)[0], main) if main else None
+    inlaser, late = np.zeros(len(dirs)), steps * 2 // 3          # 停的位置算不準，用最後三分之一路程待在雷射範圍的比例代替
     done, sure = np.zeros(len(dirs), bool), np.ones(len(dirs))
     for step in range(steps):
         pos += d * STEP
@@ -340,6 +414,8 @@ def route(img, me, targets, pierce, ss=False):
             conf = np.where(met[:, quick], conf, 0.0)
         if zone and step >= tail:                      # 停的位置算不準，用後半段待在那一區的時間比例代替
             inzone += (pos[:, 0] > zone[0]) & (pos[:, 1] > zone[1]) & (pos[:, 0] < zone[2]) & (pos[:, 1] < zone[3])
+        if laser and step >= late:
+            inlaser += (np.abs(pos[:, 0] - laser[0]) < laser[2]) | (np.abs(pos[:, 1] - laser[1]) < laser[3])
         over = (pos < lo) | (pos > hi)
         if dw and cost:
             kx = np.clip((pos[:, 0] / 900 * 14).astype(int), 0, 13)
@@ -349,8 +425,10 @@ def route(img, me, targets, pierce, ss=False):
                              (pos[:, 0] < x0 + FIRE) & dw["左"][ky], (pos[:, 0] > x1 - FIRE) & dw["右"][ky]])
             bad = (near & ~hot).sum(0)
             hot = near
-            score -= cost * bad * np.maximum(conf, 0.7)     # 路線不準時反而可能多碰幾次，不能打折
+            near_fire = near[[2, 3, 0, 1]]
+            score -= cost * bad * np.maximum(conf, 0.7) * going     # 路線不準時反而可能多碰幾次，不能打折；卡住就停了，後面的火多半碰不到
             burn += bad
+            burnw += bad * going
         d[over] *= -1
         prev[over.any(1)] = -1
         np.clip(pos, lo, hi, out=pos)
@@ -364,26 +442,64 @@ def route(img, me, targets, pierce, ss=False):
         if len(hs):
             t = ((pos[:, None] - hs[None]) ** 2).sum(2) < (bot.BALL_R + 25) ** 2
             # 快死時愛心最重要，而且越早碰到越可靠
-            worth = 15 * max(0.1, 1 - step * STEP / 2500) if hp < 0.35 else 15 * (1 - hp) ** 1.5
-            score += worth * (t & ~got).sum(1) * np.minimum(conf, sure)
+            worth = (0.3 if urgent >= 4 and rev and hp > 0.2 else 1.0) * 15 * max(0.1, 1 - step * STEP / 2500) if hp < 0.35 else (0.3 if urgent >= 4 and rev else 1.0) * 15 * (1 - hp) ** 1.5      # 倒數快歸零時先打優先怪，不要去撿愛心
+            score += worth / bossw * (t & ~got).sum(1) * np.minimum(conf, sure)
             got |= t
         if n:
             rel = pos[:, None] - c[None]
-            gapv, norm = contact(rel, big, isrev)
+            gapv, norm = contact(rel, big, isrev, boxes)
             inside = gapv < edge
             new = inside & ~was
             if left is None:
                 score += ((new * again).sum(1) + ((new & ~seen) * once).sum(1)) * conf
             else:                                      # 有效傷害：不超過牠剩的血，打倒再加分
                 cutv = np.minimum(new * dmg, left) * ~big
+                anyrev, jamrev = ((left > 1e-6) & isrev).any(1), np.zeros(len(dirs), bool)      # 這次卡的有沒有優先怪
+                if PLAY.jam:
+                    trust = np.where(bumps < 2, PLAY.jam_sure[0], PLAY.jam_sure[1])
+                    near = (gapv < PLAY.jam) & (left > 1e-6) & ~big
+                    for k in np.where(near.sum(1) >= 2)[0]:
+                        j = np.where(near[k])[0]
+                        for q in range(len(j) - 1):
+                            for r in j[q + 1:]:
+                                if gapv[k, j[q]] + gapv[k, r] < PLAY.jam and norm[k, j[q]] @ norm[k, r] < -0.7:
+                                    cutv[k, [j[q], r]] = np.maximum(cutv[k, [j[q], r]], trust[k] * left[k, [j[q], r]])
+                                    jams[k] += 1
+                                    jamrev[k] |= isrev[j[q]] | isrev[r]
+                    lone = ((left > 1e-6) & ~big).sum(1) == 1 if PLAY.jam_last else np.zeros(len(dirs), bool)
+                    if now_n in PLAY.jam_wall or lone.any():
+                        gaps = np.stack([pos[:, 0] - x0, x1 - pos[:, 0], pos[:, 1] - y0, y1 - pos[:, 1]], 1)      # 到左、右、上、下牆還有多遠
+                        for m, (ax, sg) in enumerate(((0, 1), (0, -1), (1, 1), (1, -1))):
+                            hit = near & (gapv + gaps[:, m, None] < PLAY.jam) & (norm[:, :, ax] * sg < -0.7)
+                            if now_n not in PLAY.jam_wall:
+                                hit &= lone[:, None]
+                            if cost:                   # 那面牆有火就不要卡
+                                hit &= ~near_fire[m][:, None]
+                            for k, q in zip(*np.where(hit)):
+                                cutv[k, q] = max(cutv[k, q], trust[k] * left[k, q])
+                                jams[k] += 1
+                                jamrev[k] |= isrev[q]
                 dead = (left > 1e-6) & (left - cutv <= 1e-6)
                 left = left - cutv
                 eff += cutv.sum(1) * conf
                 reveff += (cutv * isrev).sum(1) * conf
                 kills += dead.sum(1)
+                direct += ((cutv * 5 + dead * PLAY.kill) * np.where(isrev, urgent, 1.0)).sum(1) * conf * mobw * ((jams > was_jam) & (bumps < 2))
                 score += ((new & big) * again).sum(1) * conf
                 score += ((cutv * 5 + dead * PLAY.kill) * np.where(isrev, urgent, 1.0)).sum(1) * conf * mobw
             hits += (new & big).sum(1)
+            if left is not None and PLAY.jam:
+                stuck = jams > was_jam
+                first = stuck & (jam_at > 90000)
+                jam_at[first] = step * STEP
+                jam_bumps[first] = bumps[first]
+                kills += 2 * trust * stuck * conf
+                more = (2 * PLAY.kill * trust + PLAY.jam_bonus * max(0.3, 1.5 - step * STEP / 1000) * (bumps < 2)) * stuck * conf * mobw * np.where(jamrev, max(1.0, urgent / 1.5), np.where(anyrev, 0.3, 1.0))
+                score += more
+                direct += more * (bumps < 2)
+                going[stuck & (bumps < 2)] *= 0.5               # 實戰：卡得不牢會再滑出去（00:56 那場一發碰火掉 56%）
+                conf[stuck] *= 1 - trust[stuck]       # 卡完就停在那裡，後面的路多半走不到
+                was_jam = jams.copy()
             if PLAY.wedge:
                 k = np.where(new.any(1))[0]
                 j = new[k].argmax(1)
@@ -393,11 +509,32 @@ def route(img, me, targets, pierce, ss=False):
                 wedge[k] += w
                 score[k] += PLAY.wedge * w * conf[k]
                 prev[k] = j
+            if PLAY.boss_jam and big.any() and not pierce:     # 卡王的縫：夾在王和牆、或王和小怪之間連打
+                gaps = np.stack([pos[:, 0] - x0, x1 - pos[:, 0], pos[:, 1] - y0, y1 - pos[:, 1]], 1)
+                tight = np.zeros(len(dirs), bool)
+                for b in np.where(big)[0]:
+                    for m, (ax, sg) in enumerate(((0, 1), (0, -1), (1, 1), (1, -1))):
+                        hit = (gapv[:, b] + gaps[:, m] < PLAY.boss_jam) & (norm[:, b, ax] * sg < -0.6)
+                        tight |= hit & ~near_fire[m] if cost else hit
+                    for q in np.where(~big)[0]:
+                        alive = left[:, q] > 1e-6 if left is not None else True
+                        tight |= alive & (gapv[:, b] + gapv[:, q] < PLAY.boss_jam) & ((norm[:, b] * norm[:, q]).sum(1) < -0.6)
+                hitw = np.zeros(len(dirs), bool)
+                for w in weak:
+                    hitw |= tight & (((pos - np.array(w)) ** 2).sum(1) < 110 ** 2)
+                g1, g2 = tight & ~bjam, hitw & ~bweak
+                more = (PLAY.boss_jam_w[0] * g1 + PLAY.boss_jam_w[1] * g2) * conf * max(0.3, 1.2 - step * STEP / 2500)
+                score += more
+                bjam |= tight
+                t = tight & (new & big).any(1)         # 在縫裡來回彈才真的扣很多血，只是路過不算
+                pinch += t
+                score += PLAY.pinch_w * t * conf
+                bweak |= hitw
             for q, w in enumerate(weak):
-                at = ((pos - np.array(w)) ** 2).sum(1) < (60 if pierce else 85) ** 2
+                at = ((pos - np.array(w)) ** 2).sum(1) < (60 if pierce else PLAY.weak_r) ** 2
                 t = at & ~win[:, q] if pierce else at & (new & big).any(1)
                 win[:, q] = at
-                score += WEAK * t * conf
+                score += PLAY.weak_w * bossw * t * conf
                 whit += t
             total += (new & ~big).sum(1)
             first_hit = (new & ~seen).sum(1) if PLAY.keep_new < 1 and not pierce else None
@@ -415,24 +552,32 @@ def route(img, me, targets, pierce, ss=False):
                     h = dot < 0
                     d[k[h]] -= 2 * dot[h][:, None] * nrm[h]
                     conf[k[h]] *= keep
+                    bumps[k[h]] += 1
                     sure[k[h]] *= 0.6                  # 撞過敵人之後路線誤差變大，愛心常常吃不到（實戰連續兩次）
             if first_hit is not None:
                 conf *= PLAY.keep_new ** first_hit
+    if laser:
+        inlaser /= steps - late
+        score -= PLAY.cross_w * min(3.0, max(0.6, 0.6 / max(hp, 0.05))) * inlaser
     if zone and not ss:
         inzone /= tail
         score += PLAY.stay_w * inzone
-    if dw and cost and urgent < 4:                     # 光是火牆就會燒死的方向不要選（碰一次約 7%）
-        score -= 25 * np.clip((burn * FIRE_HP - hp + 0.14) / 0.14, 0, 1)
-    INFO.update(wedge=wedge, reveff=reveff, kills=kills, eff=eff, burn=burn, score=score, met=met)
-    s = np.mean([np.roll(score, k) for k in range(-PLAY.spread, PLAY.spread + 1)], axis=0)
+    if dw and cost:                                   # 光是火牆就會燒死的方向不要選（碰一次約 7%）
+        score -= 25 / bossw * np.clip((burnw * FIRE_HP - hp + 0.14) / 0.14, 0, 1)
+    INFO.update(pinch=pinch, bjam=bjam, bweak=bweak, bhits=hits, whit=whit, jam_at=jam_at, jam_bumps=jam_bumps, jams=jams, inlaser=inlaser, wedge=wedge, reveff=reveff, kills=kills, eff=eff, burn=burn, score=score, met=met)
+    s = np.mean([np.roll(score - direct, k) for k in range(-PLAY.spread, PLAY.spread + 1)], axis=0)
+    s += np.mean([np.roll(direct, k) for k in range(-PLAY.jam_spread, PLAY.jam_spread + 1)], axis=0)
     i = int(np.argmax(s))
     how = f"撞隊友 {int(met[i].sum())} 顆、小怪 {int((seen[i] & ~big).sum())}/{int((~big).sum())} 隻" if n else f"撞隊友 {int(met[i].sum())} 顆"
     how += f"、優先怪 {int((seen[i] & isrev).sum())}/{len(rev)}" if rev else ""
     how += f"、王 {int(hits[i])} 次" if big.any() else ""
     how += f"、弱點 {int(whit[i])} 次" if weak else ""
+    how += f"、王剩 {INFO['boss_hp']:.0%} 先收掉" if bossw > 1 else ""
     how += f"、待在指定區 {inzone[i]:.0%}" if zone and not ss else ""
+    how += f"、停在雷射上 {inlaser[i]:.0%}" if laser else ""
     how += f"、共打小怪 {int(total[i])} 下" if total[i] else ""
-    how += f"、卡兩隻之間 {int(wedge[i])} 下" if PLAY.wedge else ""
+    how += f"、卡縫 {int(jams[i])} 組" if PLAY.jam else ""
+    how += ("、卡王的縫打弱點" if bweak[i] else "、卡王的縫") + f"（夾著打 {int(pinch[i])} 下）" if bjam[i] else ""
     how += "、剩一隻優先連打" if alone else ""
     how += f"、傷害壁 {int(burn[i])} 次" if dw and any(v.any() for v in dw.values()) else ""
     how += f"、愛心 {int(got[i].sum())}/{len(heart)}" if heart else ""
