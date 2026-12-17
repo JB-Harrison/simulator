@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 import adbctl
+import control
 import bot
 from stages import mikai_9, mikai_10, ruins
 
@@ -30,7 +31,7 @@ TPL = {n: T(n) for n in [
     "btn_detail", "badge_new", "btn_solo", "hdr_helper", "btn_sortie", "connecting", "loading", "loading2",
     "dlg_miracle", "dlg_giveup", "dlg_helperteam", "dlg_retry",
     "btn_bulk", "hdr_bulk", "hdr_owned", "btn_decide", "badge_cleared", "dlg_dup_helper",
-    "btn_ruins", "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "btn_back", "badge_bonus", "btn_mikai", "hdr_cleared_mons", "hdr_ruins", "hdr_mikai", "hdr_tower",
+    "btn_ruins", "btn_training", "hdr_training", "dlg_bonus", "dlg_tip_ok", "dlg_maint", "dlg_reward", "btn_back", "badge_bonus", "btn_mikai", "hdr_cleared_mons", "hdr_ruins", "hdr_mikai", "hdr_tower", "hdr_evolve", "nav_bar", "dlg_resume",
 ]}
 
 # 開場隊形：四顆彈珠的位置（BATTLE 1 第一回合）
@@ -60,6 +61,22 @@ def find_all(img, name, th=0.8):
 def find(img, name, th=0.8):
     hits = find_all(img, name, th)
     return hits[0][0] if hits else None
+
+
+def orange_ok(img):
+    """畫面上任何橘色的 OK 按鈕（公告、登入獎勵、日期已改變…），回傳位置。只認橘底白字的「OK」，是／否的視窗不會中。"""
+    ok = TPL["ok_clear"][12:58, 62:136]
+    p = None
+    for (x, y), s in sorted(find_all(img, "ok_clear", 0.6), key=lambda v: -v[1])[:3]:
+        roi = img[max(0, y - 45):y + 45, max(0, x - 70):x + 70]
+        if roi.shape[0] < 46 or roi.shape[1] < 74 or cv2.matchTemplate(roi, ok, cv2.TM_CCOEFF_NORMED).max() < 0.85:
+            continue
+        side = np.concatenate([img[y - 8:y + 8, max(0, x - 75):x - 45], img[y - 8:y + 8, x + 45:x + 75]], axis=1).astype(int)
+        b, g, r = side[..., 0], side[..., 1], side[..., 2]
+        if ((r > 200) & (g > 50) & (g < 170) & (b < 60)).mean() > 0.8:      # 兩側是亮橘色（變暗＝被別的視窗蓋住，不按）
+            p = (x, y)
+            break
+    return p
 
 
 def learn_party(img):
@@ -100,7 +117,11 @@ FLOWS = {
     "training": dict(path="training", title="hdr_training", helper="own",         bulk=False, lose="retry", cost=6),
     "bonus":    dict(path="training", title="hdr_training", helper="own",         bulk=False, lose="retry", cost=1),
     "ruins":    dict(path="ruins",    title="hdr_ruins",    helper="fixed",       bulk=False, lose="stop",  cost=0),    # 歷戰遺址：指定隊伍，不選幫手不編組
+    "evolve":   dict(path="evolve",   title="hdr_evolve",   helper="own",         bulk=False, lose="stop",  cost=10),   # 強化進化：走到幫手畫面由 evolve.py 負責
 }
+
+
+KEEP_SHOTS = ("ruins", "mikai")     # 有特殊機制、要檢討打法的系列才每一發存圖；固定流程的只在停下來或打輸時存一張
 
 
 def flow(key):
@@ -285,10 +306,67 @@ def set_stage(img=None, force=None):
         log(f"  這一關用專屬打法：{stage.NAME}")
 
 
-def main(max_runs=99, keep_team=False):
+CONNECTED = False         # 呼叫的腳本已經連好線就設 True，每場省幾秒
+RESULT = None             # 最近一場的結果：win／lose（給 evolve.py 這類一場一場呼叫的腳本看）
+
+
+STUCK = False             # 最近一次 main 是不是因為畫面卡住才停
+GAME = "jp.co.mixi.monsterstrikeTW"
+RESUME_YES = (280, 1012)  # 「要重開中斷的冒險嗎？」的「是」
+
+
+def game_in_front():
+    """遊戲是不是還在最前面（閃退會掉到模擬器的桌面，那裡不能亂點）。讀不到就當作還在。"""
+    out = adbctl.adb("shell", "dumpsys window | grep mCurrentFocus", capture=True) or b""
+    out = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+    return GAME in out or "/" not in out
+
+
+def restart_game(limit=180):
+    """畫面卡住時重開遊戲。打到一半的冒險遊戲會問要不要接著打，按「是」就回到同一關。
+    回傳 "battle"（回到戰鬥）、"menu"（回到選單），救不回來回傳 None。"""
+    log(f"重開遊戲。截圖：{snapshot('restart')}")
     adbctl.connect()
     adbctl.kill_capture_loops()
-    runs = 0
+    adbctl.adb("shell", f"am force-stop {GAME}")
+    time.sleep(2)
+    adbctl.adb("shell", f"am start -n {GAME}/jp.co.mixi.monsterstrike.MonsterStrike")
+    t0, resumed, title_at = time.time(), False, 0
+    while time.time() - t0 < limit:
+        time.sleep(1)
+        if control.stopping():
+            return None
+        img = adbctl._screenshot_direct()
+        ok = orange_ok(img)
+        if find(img, "dlg_resume", 0.85):
+            log("  要重開中斷的冒險嗎？→ 是")
+            adbctl.quick_tap(*RESUME_YES)
+            resumed = True
+            time.sleep(3)
+        elif ok:
+            log(f"  橘色 OK {ok}")
+            adbctl.quick_tap(*ok)
+            time.sleep(2)
+        elif hud_visible(img):
+            log("  回到戰鬥，接著打")
+            return "battle"
+        elif find(img[1480:1600, 600:740], "nav_bar", 0.7):
+            log("  回到選單")
+            return "menu"
+        elif not resumed and img.mean() > 90 and time.time() - title_at > 6:     # 標題畫面（很亮的整張圖）：點中間進遊戲
+            adbctl.quick_tap(450, 1150)
+            title_at = time.time()
+    log(f"  重開後 {limit} 秒還是沒回到遊戲。截圖：{snapshot('restart')}")
+    return None
+
+
+def main(max_runs=99, keep_team=False):
+    global RESULT, STUCK
+    STUCK = False
+    if not CONNECTED:
+        adbctl.connect()
+        adbctl.kill_capture_loops()
+    RESULT, runs = None, 0
     first_turn = False
     last_slot = None
     turn = 0
@@ -323,6 +401,13 @@ def main(max_runs=99, keep_team=False):
     bulk_start = time.time()
 
     while True:
+        gone = control.wait_if_paused()
+        if gone:                             # 暫停的時間不算進各種「等太久」
+            shot_at, unknown_since, hud_idle_since, no_shooter_since, wrong_title_since, entering_at, reward_at, bulk_tapped_at = (
+                t + gone if t else t for t in (shot_at, unknown_since, hud_idle_since, no_shooter_since, wrong_title_since,
+                                               entering_at, reward_at, bulk_tapped_at))
+        if control.stopping():
+            max_runs = min(max_runs, runs)   # 打完這場就停
         # 上一張是戰鬥畫面才直接拿最新那張（換人馬上看到）；選單一律等點擊之後拍的新畫面
         img = adbctl.screenshot(fresh=not battle_view)
         now = time.time()
@@ -401,6 +486,7 @@ def main(max_runs=99, keep_team=False):
             tap_wait(img, 450, 1140)
             if gave_up and flow("lose") == "stop":
                 log(f"第 {runs} 場打輸了，已放棄，停止。")
+                RESULT = "lose"
                 return
             if gave_up:
                 log(f"第 {runs} 場打輸已放棄，回到樓層清單重打同一層（不往回打）。")
@@ -430,6 +516,7 @@ def main(max_runs=99, keep_team=False):
                 if still or waited > 60:
                     reshoots += 1
                     if reshoots > 3:
+                        STUCK = True
                         log(f"同一格重射 3 次還是沒換人，停止。截圖：{snapshot('stuck')}")
                         return
                     log(f"  第 {slot + 1} 格好像沒射出去，重射（第 {reshoots} 次）")
@@ -465,7 +552,8 @@ def main(max_runs=99, keep_team=False):
             turn += 1
             seen_at = now                    # 看到輪到這一格的時間
             shooter, target, direction, balls = bot.plan(img, slot)
-            bot.save_debug(img, turn, slot, shooter, target, balls)
+            if MODE in KEEP_SHOTS:
+                bot.save_debug(img, turn, slot, shooter, target, balls)
             if MODE == "ruins":                                # 歷戰遺址：時機對就開 SS，改瞄準王
                 why = ruins.want_ss(img, slot)
                 if why and shooter:
@@ -529,18 +617,34 @@ def main(max_runs=99, keep_team=False):
                     tap_wait(img, *p)
                     continue
                 log(f"第 {runs} 場過關")
+                RESULT = "win"
                 in_battle = True
                 tap_wait(img, *p)
                 continue
             # 盤面上但沒輪到誰：過場、敵人回合、Boss 進場…
             hud_idle_since = hud_idle_since or now
             if now - hud_idle_since > 90:
+                STUCK = True
                 log(f"戰鬥畫面卡住超過 90 秒（可能輸了要續關），停止。截圖：{snapshot('stuck')}")
                 return
             collect_coins(img)
             continue
         hud_idle_since = None
         last_slot = None
+
+        # 看到最下面的主選單列（主選單、怪物、商店…）＝已經回到選單：不再點「跳過演出」的位置（那裡是「冒險」按鈕）
+        in_menu = find(img[1480:1600, 600:740], "nav_bar", 0.7) is not None
+        if in_menu:
+            reward_at = 0
+            if runs >= max_runs and RESULT and not (find(img, "dlg_bonus", 0.85) or orange_ok(img)):
+                log(f"已打 {runs} 場，達到上限，停止。")
+                return
+
+        if find(img, "dlg_resume", 0.85):    # 遊戲自己重開過：接著打中斷的那一關
+            log("  要重開中斷的冒險嗎？→ 是")
+            unknown_since = None
+            tap_wait(img, *RESUME_YES)
+            continue
 
         # 過完最後一關會多一個「獲得獎勵」視窗，只有 OK 可以按
         p = find(img, "dlg_reward", 0.85) and find(img, "ok_clear")
@@ -574,6 +678,13 @@ def main(max_runs=99, keep_team=False):
             state("獎勵 OK")
             in_battle = False
             reward_at = now
+            tap_wait(img, *p)
+            continue
+
+        p = orange_ok(img)                   # 其他視窗（公告、登入獎勵、日期已改變…）：橘色 OK 都可以按
+        if p:
+            log(f"  橘色 OK {p}")
+            unknown_since = None
             tap_wait(img, *p)
             continue
 
@@ -630,7 +741,8 @@ def main(max_runs=99, keep_team=False):
             ruins.reset()
             if MODE == "ruins":
                 bot.STAGE_AIM = ruins.aim
-            snapshot("sortie")               # 記下這場用的隊伍
+            if MODE in KEEP_SHOTS:
+                snapshot("sortie")           # 記下這場用的隊伍
             adbctl.warm_touch()              # 先接通觸控，第一發不用再等
             hud_first = ready_at = intro_tap_at = 0
             log(f"第 {runs} 場：出擊")
@@ -680,6 +792,9 @@ def main(max_runs=99, keep_team=False):
                 time.sleep(0.3)
                 continue
             wrong_title_since, wrong_backs = None, 0
+            if runs >= max_runs:
+                log(f"已打 {runs} 場，達到上限，停止。")
+                return
             st = stamina(img)
             if st < flow("cost"):
                 time.sleep(1.0)              # 可能截到轉場中的畫面，再看一次確認
@@ -804,6 +919,10 @@ def main(max_runs=99, keep_team=False):
         is_unknown = True
         if not was_unknown or unknown_since is None:
             unknown_since = now
+        if not game_in_front():
+            STUCK = True
+            log(f"遊戲不在畫面上（可能閃退了），停止。截圖：{snapshot('crash')}")
+            return
         # 走錯頁：左上角有返回箭頭＝在選單裡（不是結算畫面），等 4 秒還是不認得就按返回
         p = find(img, "btn_back", 0.85)
         if p:
@@ -820,7 +939,7 @@ def main(max_runs=99, keep_team=False):
             state("進關動畫（等待）")
             time.sleep(0.3)
             continue
-        if not p and in_battle and now - unknown_since < 60:
+        if not p and not in_menu and in_battle and now - unknown_since < 60:
             # 結算畫面（全螢幕、沒有 HUD）：點下方空白處往下走
             state("結算畫面（點擊往下）")
             adbctl.tap(450, 1300)
@@ -833,6 +952,7 @@ def main(max_runs=99, keep_team=False):
             time.sleep(0.5)
             continue
         if now - unknown_since > 25:
+            STUCK = True
             log(f"不認得的畫面超過 25 秒，停止。截圖：{snapshot('unknown')}")
             return
         time.sleep(0.7)
@@ -857,6 +977,17 @@ if __name__ == "__main__":
     for n in STAGES:                # 已經在戰鬥中才啟動時用 stage9、stage10；從選單進場會自己認
         if f"stage{n}" in args:
             set_stage(force=n)
+    control.begin()
+    if "here" in args:              # here＝使用者已經在遊戲裡點到要打的關卡，只打這一場
+        args.remove("here")
+        img = adbctl._screenshot_direct()
+        if not (find(img, "btn_solo") or find(img, "hdr_helper", 0.85) or find(img, "btn_sortie")):
+            sys.exit("請先在遊戲裡點到要打的關卡（停在單人／多人、選擇幫手或出擊的畫面）再開始。")
+        args = [a for a in args if not a.isdigit()] + ["1"]
     keep = "keep" in args           # keep＝第一場用畫面上已經編好的隊伍，不重新編組
     args = [a for a in args if a != "keep" and not a.startswith("stage")]
     main(int(args[0]) if args else 99, keep)
+    for k in range(3):              # 卡住：重開遊戲接著打，最多救 3 次
+        if not STUCK or control.stopping() or not restart_game():
+            break
+        main(0 if args == ["1"] else int(args[0]) if args else 99)

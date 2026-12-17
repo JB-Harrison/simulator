@@ -2,6 +2,7 @@
 import gzip
 import socket
 import struct
+import shutil
 import subprocess
 import time
 
@@ -9,7 +10,21 @@ import cv2
 import numpy as np
 
 ADB = r"C:\Users\a0989\AppData\Local\Android\Sdk\platform-tools\adb.exe"
-SERIAL = "emulator-5554"
+
+
+def _serial():
+    """BlueStacks 重開後代號可能變：哪個連得上就用哪個，都沒有就重新連線。"""
+    for _ in range(2):
+        out = subprocess.run([ADB, "devices"], capture_output=True, text=True).stdout
+        up = [x.split()[0] for x in out.splitlines()[1:] if x.split()[1:2] == ["device"]]
+        for s in ("emulator-5554", "127.0.0.1:5555"):
+            if s in up:
+                return s
+        subprocess.run([ADB, "connect", "127.0.0.1:5555"], capture_output=True)
+    return "emulator-5554"
+
+
+SERIAL = _serial()
 
 
 def adb(*args, capture=False):
@@ -126,6 +141,89 @@ class _FrameStream:
     last_given = 0.0
 
 
+class _VideoStream(_FrameStream):
+    """背景錄影串流：模擬器用 screenrecord 一直送 H.264 影片，電腦這邊用 ffmpeg 解開，隨時保留最新一張。
+    每秒約 40 張、延遲約 0.15 秒。一直 screencap 每張會讓 BlueStacks 漏約 1.6 MB（每小時 23 GB），這樣幾乎不會。"""
+    FRAME = 900 * 1600 * 3
+    GAP = 0.15                  # 兩次給的畫面至少隔這麼久，「連續兩張沒動＝停住」的判斷才有意義
+    REC = "screenrecord --output-format=h264 --bit-rate 12M --size 900x1600 -"
+    # 不能加 -fflags nobuffer：會把開頭的關鍵影格丟掉，要等十幾秒才有第一張
+    DEC = ("ffmpeg -loglevel quiet -flags low_delay -threads 1 -probesize 32 -analyzeduration 0 -f h264 -i pipe:0 "
+           "-fps_mode passthrough -f rawvideo -pix_fmt bgr24 pipe:1").split()
+    given_at = 0.0
+
+    def _run(self):
+        import threading
+        while self.alive:
+            if self.paused:
+                time.sleep(0.02)
+                continue
+            rec = dec = None
+            try:
+                rec = self.proc = subprocess.Popen([ADB, "-s", SERIAL, "exec-out", self.REC], stdin=subprocess.DEVNULL,
+                                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                dec = subprocess.Popen(self.DEC, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                threading.Thread(target=self._feed, args=(rec, dec), daemon=True).start()
+                while self.alive and not self.paused:
+                    buf = dec.stdout.read(self.FRAME)
+                    if len(buf) < self.FRAME:
+                        break                            # screenrecord 最多錄 3 分鐘，結束就重開
+                    img = np.frombuffer(buf, np.uint8).reshape(1600, 900, 3).copy()
+                    with self.lock:
+                        self.latest = (time.time(), img)
+                        self.lock.notify_all()
+            except Exception:
+                time.sleep(0.2)
+            finally:
+                for x in (rec, dec):
+                    if x:
+                        x.kill()
+                        x.wait()
+
+    @staticmethod
+    def _feed(rec, dec):
+        """把影片餵給 ffmpeg。解碼器要看到下一張的開頭才會吐出這一張，
+        所以畫面靜止（沒有新資料）時補一個分隔記號，把最後一張推出來。"""
+        import threading
+        lock, last = threading.Lock(), [0.0, False]
+
+        def flush():
+            while dec.poll() is None:
+                time.sleep(0.01)
+                with lock:
+                    if last[1] and time.time() - last[0] > 0.04:
+                        last[1] = False
+                        try:
+                            dec.stdin.write(b"\0\0\0\1\x09\xf0" * 2)
+                            dec.stdin.flush()
+                        except (OSError, ValueError):
+                            return
+        threading.Thread(target=flush, daemon=True).start()
+        try:
+            while True:
+                data = rec.stdout.read1(1 << 16)
+                if not data:
+                    break
+                with lock:
+                    dec.stdin.write(data)
+                    dec.stdin.flush()
+                    last[:] = [time.time(), True]
+        except (OSError, ValueError):
+            pass
+        with lock:
+            try:
+                dec.stdin.close()
+            except OSError:
+                pass
+
+    def get(self, newer_than, timeout=0.8):
+        """畫面靜止時不會有新的一張，0.8 秒沒有就回傳 None（由 screenshot 另外拍一張確認）。"""
+        time.sleep(max(0.0, self.given_at + self.GAP - time.time()))
+        img = super().get(newer_than, timeout)
+        self.given_at = time.time()
+        return img
+
+
 _stream = None
 
 
@@ -134,7 +232,8 @@ def screenshot(fresh=True):
     fresh=False：拿手上最新的一張（戰鬥中一直看畫面時用，幾乎不用等）。"""
     global _stream
     if _stream is None:
-        _stream = _FrameStream()
+        _stream = (_VideoStream if shutil.which("ffmpeg") else _FrameStream)()      # 沒裝 ffmpeg 才用舊的
+        _stream.get(time.time() - 1, 3)                                              # 等第一張
     now = time.time()
     # fresh=False 也不重複給同一張：至少要比上次給的新
     img = _stream.get(now + 0.25 if fresh else max(now - 0.6, _stream.last_given))
@@ -272,6 +371,6 @@ def resume_stream():
 def kill_capture_loops():
     """清掉模擬器裡殘留的連續截圖迴圈（以前的版本關不乾淨，會越積越多拖慢截圖）。"""
     try:
-        adb("shell", "pkill -9 -f 'screencap' ; true", capture=True)
+        adb("shell", "pkill -9 -f 'screencap' ; pkill -9 screenrecord ; true", capture=True)
     except Exception:
         pass

@@ -9,6 +9,7 @@ import cv2
 import adbctl
 import auto
 import bot
+import control
 from stages import ruins
 
 TAB, TRIES = "超絕", 1         # 輸了先分析、改好腳本再重打，不連續重試
@@ -36,6 +37,7 @@ def panel_open(img):
 
 def to_list():
     for _ in range(14):
+        control.wait_if_paused()
         img = shot()
         if auto.title_is(img, "hdr_ruins"):
             if not panel_open(img):
@@ -75,6 +77,8 @@ def play(name, lv):
     ruins.load(name, lv)
     for k in range(1, TRIES + 2):
         to_list()
+        if control.stopping():
+            return False
         adbctl.tap(*STAGES[name])
         time.sleep(2.2)
         img = shot()
@@ -101,22 +105,31 @@ def play(name, lv):
         for f in glob.glob("log/raw*.png"):
             os.remove(f)
         auto.main(1, True)
-        d = f"log/ruins/{name}_Lv{lv}_{time.strftime('%H%M')}"
-        os.makedirs(d, exist_ok=True)
-        for f in glob.glob("log/raw*.png"):
-            shutil.copy(f, d)
-        to_list()
-        record(name, lv, d)
+        keep(name, lv)
+
+
+def keep(name, lv):
+    """存下這場的截圖，回到清單，輸了就記一筆。"""
+    d = f"log/ruins/{name}_Lv{lv}_{time.strftime('%H%M')}"
+    os.makedirs(d, exist_ok=True)
+    for f in glob.glob("log/raw*.png"):
+        shutil.copy(f, d)
+    to_list()
+    record(name, lv, d)
 
 
 if __name__ == "__main__":
+    control.begin()
     auto.MODE = "ruins"
     a = sys.argv[1:]
     bot.STAGE_AIM = ruins.aim
     if a[:1] == ["resume"]:                            # 戰鬥打到一半接手
         ruins.load(a[1], int(a[2]))
         auto.main(0, True)
-        a = a[1:]
+        keep(a[1], int(a[2]))
+        a = a[3:]                                      # 接手的這場打完就好，不自動再開一場
     for n, l in zip(a[::2], a[1::2]):
+        if control.stopping():
+            break
         play(n, int(l))
     auto.log("歷戰遺址：這批打完，停止。")
