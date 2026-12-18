@@ -16,6 +16,7 @@ import numpy as np
 import adbctl
 import control
 import bot
+import team
 from stages import mikai_9, mikai_10, ruins
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -118,6 +119,7 @@ FLOWS = {
     "bonus":    dict(path="training", title="hdr_training", helper="own",         bulk=False, lose="retry", cost=1),
     "ruins":    dict(path="ruins",    title="hdr_ruins",    helper="fixed",       bulk=False, lose="stop",  cost=0),    # 歷戰遺址：指定隊伍，不選幫手不編組
     "evolve":   dict(path="evolve",   title="hdr_evolve",   helper="own",         bulk=False, lose="stop",  cost=10),   # 強化進化：走到幫手畫面由 evolve.py 負責
+    "custom":   dict(path="custom",   title=None,           helper="own",         bulk=False, lose="stop",  cost=0),    # 自訂關卡：進關由 custom.py 照錄好的路線走，helper 由參數決定
 }
 
 
@@ -134,8 +136,8 @@ def title_is(img, name):
 
 def wrong_series(img):
     """目前的關卡清單是不是別的系列（標題是其他流程的、不是自己的）。"""
-    return not title_is(img, flow("title")) and \
-        any(title_is(img, t) for t in {f["title"] for f in FLOWS.values()} - {flow("title")})
+    return MODE != "custom" and not title_is(img, flow("title")) and \
+        any(title_is(img, t) for t in {f["title"] for f in FLOWS.values()} - {flow("title"), None})
 
 
 def stamina(img):
@@ -290,6 +292,7 @@ def snapshot(tag):
     return path
 
 
+TEAM = None               # 出擊前要確認的隊伍編號 1～10；None＝不檢查
 INTRO_TAP = False         # 開場點畫面不會變快（2026-12-16 試過 3.1 對 3.9 秒，差距看不出來）
 
 
@@ -688,6 +691,17 @@ def main(max_runs=99, keep_team=False):
             tap_wait(img, *p)
             continue
 
+        # ---- 出擊前確認隊伍編號，不對就切過去（要在一次編組之前，才不會改到別隊）----
+        if TEAM and runs < max_runs and find(img, "btn_sortie"):
+            try:
+                if team.ensure(TEAM, log):
+                    bot.set_slot_types(["?"] * 4)        # 換隊伍了，類型和集氣重新認
+                    bot.NOT_CHARGE.clear()
+                    continue
+            except team.TeamError as e:
+                log(f"隊伍確認失敗：{e}，沒有出擊，停止。截圖：{snapshot('team')}")
+                sys.exit(1)
+
         # ---- 一次編組：選「持有」裡有編號的前三名（按一次編組 → 點三隻 → 決定，一路接著做）----
         p = find(img, "btn_sortie") if not bulk_done else None
         b = find(img, "btn_bulk", 0.85) if p else None
@@ -784,6 +798,8 @@ def main(max_runs=99, keep_team=False):
             if time.time() - solo_at < 6:        # 剛點過「單人」，畫面還沒換完：再點會點到幫手畫面的搜尋框
                 time.sleep(0.3)
                 continue
+            if MODE == "custom":                     # 打完回到清單：選關由 custom.py 負責
+                return
             if not title_is(img, flow("title")):      # 標題不是這個系列：不選關
                 wrong_title_since = wrong_title_since or now
                 if now - wrong_title_since > 6:
@@ -958,6 +974,16 @@ def main(max_runs=99, keep_team=False):
         time.sleep(0.7)
 
 
+def team_arg(args):
+    """參數裡的 team=5：出擊前確認是隊伍 5。沒寫就不檢查。"""
+    v = next((a[5:] for a in args if a.startswith("team=")), None)
+    if v is None:
+        return None
+    if not v.isdigit() or not 1 <= int(v) <= 10:
+        sys.exit(f"隊伍編號要是 1～10，不是 {v}")
+    return int(v)
+
+
 MODES = {
     "ruins": "歷戰遺址：目前只支援從「選擇隊伍」畫面開始（指定隊伍，直接出擊；輸了就停）",
     "mikai": "未開之大地：冒險 → 未開之大地 → 最上面沒過的據點 → 單人 → 大家的過關怪物最上面那一個 → 一次編組前三名 → 出擊（輸了就停）",
@@ -969,6 +995,8 @@ MODES = {
 if __name__ == "__main__":
     # 用法：python auto.py [模式] [最多幾場]，例如 python auto.py tower 5
     args = sys.argv[1:]
+    TEAM = team_arg(args)
+    args = [a for a in args if not a.startswith("team=")]
     mode = args.pop(0) if args and not args[0].isdigit() else "tower"
     if mode not in MODES:
         sys.exit(f"不認得的模式 {mode}，可用：{', '.join(MODES)}")

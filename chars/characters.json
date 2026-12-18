@@ -22,9 +22,9 @@
     "ball": "chars/c3_ball.png",
     "type": "貫通",
     "charge": true,
-    "full_at": 0.996,
+    "full_at": 0.936,
     "full_miss": 0,
-    "full_ok": 0.996
+    "full_ok": 0.936
   },
   "c4": {
     "name": "有角金髮(助戰)",
@@ -60,9 +60,9 @@
     "type": "反射",
     "ball_dy": -8,
     "charge": true,
-    "full_at": 0.463,
+    "full_at": 0.429,
     "full_miss": 0,
-    "full_ok": 0.463
+    "full_ok": 0.429
   },
   "c9": {
     "name": "未命名9",
@@ -162,9 +162,9 @@
     "portrait": "chars/c21_portrait.png",
     "type": "反射",
     "charge": true,
-    "full_at": 0.413,
-    "full_miss": 0,
-    "full_ok": 0.413
+    "full_at": 0.32,
+    "full_miss": 1,
+    "full_ok": 0.37
   },
   "c22": {
     "name": "未命名22",
@@ -222,12 +222,33 @@
     "name": "未命名29",
     "portrait": "chars/c29_portrait.png",
     "type": "反射",
-    "charge_miss": 1
+    "charge": false
   },
   "c30": {
     "name": "未命名30",
     "portrait": "chars/c30_portrait.png",
     "type": "貫通",
     "charge": false
+  },
+  "c31": {
+    "name": "未命名31",
+    "portrait": "chars/c31_portrait.png",
+    "type": "貫通",
+    "charge": true
+  },
+  "c32": {
+    "name": "未命名32",
+    "portrait": "chars/c32_portrait.png",
+    "type": "貫通",
+    "charge_miss": 2
+  },
+  "c33": {
+    "name": "未命名33",
+    "portrait": "chars/c33_portrait.png",
+    "type": "反射",
+    "full_at": 0.54,
+    "full_miss": 2,
+    "charge": true,
+    "full_ok": 0.59
   }
 }

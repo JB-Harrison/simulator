@@ -2,7 +2,7 @@
 火、水、木、光、闇 各 10 次一直輪流，打到體力不夠就停（不用寶珠、不用奇蹟罐）。
 進場：冒險 → 強化進化 → 追求所有獸神龍 → 選屬性 → 單人 → 自己的好友幫手 → 用目前的隊伍出擊。打法用共通打法。
 進度記在 log/evolve.json，停掉再執行會接著打；python evolve.py reset 從頭算。
-只打一種屬性：python evolve.py only=dark 50；每種屬性打幾場：each=10。"""
+只打一種屬性：python evolve.py only=dark 50；每種屬性打幾場：each=10；出擊前確認是隊伍 5：team=5。"""
 import json
 import os
 import subprocess
@@ -154,6 +154,7 @@ def memory():
 if __name__ == "__main__":
     control.begin()
     auto.MODE, bot.STAGE_AIM = "evolve", None
+    auto.TEAM = auto.team_arg(sys.argv[1:])
     opt = dict(a.split("=") for a in sys.argv[1:] if "=" in a)
     only, EACH = opt.get("only"), int(opt.get("each", EACH))
     if only and only not in NAME:
